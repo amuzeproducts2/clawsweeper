@@ -52,6 +52,11 @@ import {
   macroscopeDismissedApprovalIds,
   macroscopeEarlierApproval,
   macroscopeReReviewDecision,
+  macroscopeApprovalMeetsReviewRule,
+  mergeLaneWouldPass,
+  readMacroscopeReReviewState,
+  withMacroscopeApprovalOfHead,
+  writeMacroscopeReReviewHead,
   macroscopeReReviewRequested,
   macroscopeSkippedAsAlreadyReviewed,
   requestMacroscopeReReview,
@@ -4462,12 +4467,16 @@ test("a skipped Correctness check counts only when Macroscope reviewed no code",
           name: "Macroscope - Correctness Check",
           app: { slug: "macroscopeapp" },
           head_sha: headSha,
+          conclusion: "skipped",
+          completed_at: "2026-11-28T10:00:00Z",
           output: { title: "No code objects were reviewed." },
         },
         {
           name: "Node checks",
           app: { slug: "github-actions" },
           head_sha: headSha,
+          conclusion: "skipped",
+          completed_at: "2026-11-28T10:00:00Z",
           output: { title: "No code objects were reviewed." },
         },
       ],
@@ -4709,30 +4718,94 @@ test("an already-reviewed skip binds the same way in every merge lane", () => {
 });
 
 test("titles are read when either Macroscope review check was skipped", () => {
-  const calls = [];
-  const execute = (command, args) => {
-    calls.push(args.join(" "));
-    return {
-      check_runs: [
-        {
-          name: "Macroscope - Approvability Check",
-          app: { slug: "macroscopeapp" },
-          head_sha: headSha,
-          output: { title: "No code changes (prior analysis still applies)" },
-        },
-      ],
-    };
+  const run = (title, conclusion = "skipped", name = "Macroscope - Approvability Check") => ({
+    name,
+    app: { slug: "macroscopeapp" },
+    head_sha: headSha,
+    conclusion,
+    output: { title },
+  });
+  const titlesFor = (runs, checks = skippedMacroscopeChecks({ correctness: false })) => {
+    const calls = [];
+    const titles = macroscopeCheckTitles(REPO, headSha, checks, (command, args) => {
+      calls.push(args.join(" "));
+      return [{ check_runs: runs }];
+    });
+    return { titles, calls };
   };
-  assert.deepEqual(
-    macroscopeCheckTitles(
-      "amuzeproducts2/example",
-      headSha,
-      skippedMacroscopeChecks({ correctness: false }),
-      execute,
+  const one = titlesFor([run("No code changes (prior analysis still applies)")]);
+  assert.deepEqual(one.titles, {
+    "Macroscope - Approvability Check": "No code changes (prior analysis still applies)",
+  });
+  assert.equal(one.calls.length, 1);
+  assert.match(one.calls[0], /--paginate --slurp/);
+  assert.match(one.calls[0], new RegExp(`commits/${headSha}/check-runs\\?per_page=100&filter=all`));
+  // Runs of one name that agree keep their title (a skip repeated after a re-review).
+  assert.deepEqual(titlesFor([run("Diff unchanged"), run("Diff unchanged")]).titles, {
+    "Macroscope - Approvability Check": "Diff unchanged",
+  });
+  // Runs that disagree leave no title, whatever their order or timing: an older "Diff
+  // unchanged" never explains another skip, and a run in progress or passed explains none.
+  for (const runs of [
+    [run("Diff unchanged"), run("Per-PR cost limit exceeded")],
+    [run("Per-PR cost limit exceeded"), run("Diff unchanged")],
+    [run("Diff unchanged"), run("Waiting on other code review checks to complete...", "")],
+    [run("Diff unchanged"), run("Looks good", "success")],
+    [run("No code objects were reviewed."), run("Per-PR cost limit exceeded")],
+  ]) {
+    assert.deepEqual(
+      titlesFor(runs).titles,
+      {},
+      JSON.stringify(runs.map((item) => item.output.title)),
+    );
+  }
+  // So the gate sees an unexplained skip.
+  assert.equal(
+    macroscopeApprovalBlocker(
+      dependabotPr(),
+      skippedMacroscopeChecks(),
+      macroscopeApproval(),
+      [],
+      [],
+      {
+        checkTitles: {
+          "Macroscope - Correctness Check": "Diff unchanged",
+          ...titlesFor([run("Diff unchanged"), run("Per-PR cost limit exceeded")]).titles,
+        },
+      },
     ),
-    { "Macroscope - Approvability Check": "No code changes (prior analysis still applies)" },
+    "Macroscope coverage incomplete (Macroscope - Approvability Check: SKIPPED)",
   );
-  assert.equal(calls.length, 1);
+  // A latest run that was not skipped explains nothing.
+  assert.deepEqual(titlesFor([run("Looks good", "success")]).titles, {});
+  // Several pages are read; other apps and other heads are ignored.
+  assert.deepEqual(
+    macroscopeCheckTitles(REPO, headSha, skippedMacroscopeChecks(), () => [
+      { check_runs: [run("Diff unchanged", "skipped", "Macroscope - Correctness Check")] },
+      {
+        check_runs: [
+          run("Diff unchanged"),
+          { ...run("Per-PR cost limit exceeded"), app: { slug: "github-actions" } },
+          { ...run("Per-PR cost limit exceeded"), head_sha: "other" },
+        ],
+      },
+    ]),
+    {
+      "Macroscope - Correctness Check": "Diff unchanged",
+      "Macroscope - Approvability Check": "Diff unchanged",
+    },
+  );
+  // A single (unpaginated) response and an unreadable one.
+  assert.deepEqual(
+    macroscopeCheckTitles(REPO, headSha, skippedMacroscopeChecks(), () => ({
+      check_runs: [run("Diff unchanged")],
+    })),
+    { "Macroscope - Approvability Check": "Diff unchanged" },
+  );
+  assert.deepEqual(
+    macroscopeCheckTitles(REPO, headSha, skippedMacroscopeChecks(), () => null),
+    {},
+  );
 });
 
 function dismissedEarlierApproval() {
@@ -4919,10 +4992,15 @@ test("a re-review is due only when Macroscope's skipped approval is all that is 
     );
   }
   assert.ok(decide({ conversationComments: [{ body: "@macroscope-app review" }] }));
-  assert.equal(decide({}, { state: { headSha, status: "posted", attempts: 1 } }), null);
-  assert.equal(decide({}, { state: { headSha, status: "failed", attempts: 2 } }), null);
-  assert.ok(decide({}, { state: { headSha, status: "failed", attempts: 1 } }));
-  assert.ok(decide({}, { state: { headSha: "older-head", status: "posted", attempts: 2 } }));
+  const heads = (record, sha = headSha) => ({ state: { heads: { [sha]: record } } });
+  assert.equal(decide({}, heads({ status: "posted", attempts: 1 })), null);
+  assert.equal(decide({}, heads({ status: "failed", attempts: 2 })), null);
+  assert.equal(decide({}, heads({ status: "attempted", attempts: 2 })), null);
+  assert.ok(decide({}, heads({ status: "failed", attempts: 1 })));
+  assert.ok(decide({}, heads({ status: "posted", attempts: 2 }, "older-head")));
+  assert.ok(decide({}, { state: { heads: {} } }));
+  // An unreadable record counts as used up.
+  assert.equal(decide({}, { state: { unreadable: true, heads: {} } }), null);
   // The kill switch turns it off.
   process.env.CLAWSWEEPER_MACROSCOPE_REREVIEW = "0";
   assert.equal(decide(), null);
@@ -4967,32 +5045,46 @@ function runReReview(inspection, options = {}) {
   const calls = [];
   const payloads = [];
   const writes = [];
-  let state = options.state ?? {};
-  const live = "live" in options ? options.live : { state: "OPEN", headRefOid: headSha };
+  let state = options.state ?? { heads: {} };
+  const fresh = "fresh" in options ? options.fresh : inspection;
+  const lanes = [];
+  const rules = [];
   const result = requestMacroscopeReReview(
     { repo: REPO, number: 7, inspection },
     {
+      laneWouldPass: (candidate) => {
+        lanes.push(candidate);
+        if (options.lane instanceof Error) throw options.lane;
+        return "lane" in options ? options.lane : true;
+      },
       execute: (command, args) => {
         calls.push([command, ...args]);
         if (args.some((arg) => /\/events/.test(arg))) return options.events ?? [[]];
         return "response" in options ? options.response : { id: 9 };
       },
-      liveIdentity: () => {
-        if (live instanceof Error) throw live;
-        return live;
+      reinspect: () => {
+        if (fresh instanceof Error) throw fresh;
+        return fresh;
+      },
+      reviewRuleMet: (repo, candidate) => {
+        rules.push(candidate.pr.baseRefName);
+        return "ruleMet" in options ? options.ruleMet : true;
       },
       payloadPath: (repo, name, text) => {
+        if (options.payloadError) throw options.payloadError;
         payloads.push({ repo, name, text });
         return "/payload.json";
       },
       readState: () => state,
-      writeState: (repo, number, value) => {
-        writes.push(value);
-        state = value;
+      writeState: (repo, number, sha, record) => {
+        if (options.recordFails) return false;
+        writes.push({ headSha: sha, ...record });
+        state = { heads: { ...state.heads, [sha]: record } };
+        return true;
       },
     },
   );
-  return { result, calls, payloads, writes, state };
+  return { result, calls, payloads, writes, state, lanes, rules };
 }
 
 test("the re-review request rechecks the head, records each attempt, and posts at most twice", (t) => {
@@ -5027,8 +5119,24 @@ test("the re-review request rechecks the head, records each attempt, and posts a
       [headSha, 1, "posted"],
     ],
   );
+  // The lane was asked about the head as it would be with Macroscope's approval: before
+  // and after the dismissal proof, and again on the second read before posting.
+  assert.equal(first.lanes.length, 3);
+  assert.equal(first.lanes[0].pr.reviewDecision, "APPROVED");
+  assert.ok(
+    first.lanes[0].reviews.some(
+      (review) => review.state === "APPROVED" && review.commit_id === headSha,
+    ),
+  );
   // The record stops a rerun even before the comment is visible.
   assert.equal(runReReview(reReviewInspection(), { events, state: first.state }).result, null);
+  // Not when the lane would still refuse the head after an approval, or cannot say.
+  for (const lane of [false, undefined, new Error("lane failed")]) {
+    const refused = runReReview(reReviewInspection(), { events, lane });
+    assert.equal(refused.result, null);
+    assert.equal(refused.calls.length, 0);
+    assert.equal(refused.writes.length, 0);
+  }
   // An approval still standing on an older commit needs no events.
   const standing = runReReview(reReviewInspection({ reviews: macroscopeApproval("older-commit") }));
   assert.deepEqual(standing.calls, [post]);
@@ -5037,22 +5145,64 @@ test("the re-review request rechecks the head, records each attempt, and posts a
   assert.equal(unproven.result, null);
   assert.equal(unproven.calls.length, 1);
   assert.equal(unproven.writes.length, 0);
-  // The head moved, the PR closed, or the lookup failed: nothing is sent or recorded.
-  for (const live of [
-    { state: "OPEN", headRefOid: "newer-head" },
-    { state: "CLOSED", headRefOid: headSha },
-    null,
-    new Error("gh failed"),
+  // The pull request is read again before posting. Closed, moved to another head, or
+  // changed so the request is moot (a pause label, Macroscope's own review, a red check):
+  // nothing is sent or recorded, and no action slot is used.
+  const changedPr = (changes) =>
+    reReviewInspection({
+      pr: dependabotPr({ state: "OPEN", reviewDecision: "REVIEW_REQUIRED", ...changes }),
+    });
+  for (const [label, fresh] of [
+    ["closed", changedPr({ state: "CLOSED" })],
+    ["new head", changedPr({ headRefOid: "newer-head" })],
+    ["pause label", changedPr({ labels: [{ name: "do-not-merge" }] })],
+    [
+      "Macroscope reviewed",
+      reReviewInspection({
+        reviews: [
+          ...dismissedEarlierApproval(),
+          { user: { login: "macroscopeapp[bot]" }, state: "APPROVED", commit_id: headSha },
+        ],
+      }),
+    ],
+    [
+      "red check",
+      reReviewInspection({
+        checks: skippedMacroscopeChecks().map((check) =>
+          check.name === "Node checks" ? { ...check, state: "FAILURE", bucket: "fail" } : check,
+        ),
+      }),
+    ],
   ]) {
-    const outcome = runReReview(reReviewInspection(), { events, live });
-    assert.equal(outcome.result.status, "superseded");
+    const outcome = runReReview(reReviewInspection(), { events, fresh });
+    assert.equal(outcome.result.status, "superseded", label);
+    assert.equal(outcome.calls.filter((call) => call.includes("POST")).length, 0, label);
+    assert.equal(outcome.writes.length, 0, label);
+  }
+  // The second read failing is a failure, not a moved head, and uses no attempt.
+  for (const fresh of [null, {}, new Error("gh failed")]) {
+    const outcome = runReReview(reReviewInspection(), { events, fresh });
+    assert.equal(outcome.result.status, "failed");
+    assert.match(outcome.result.reason, /could not be read again/);
     assert.equal(outcome.calls.filter((call) => call.includes("POST")).length, 0);
     assert.equal(outcome.writes.length, 0);
   }
+  // Where GitHub still requires a review, the branch's review rule must accept one
+  // approval from Macroscope; it is read once per visit.
+  const ruleRefused = runReReview(reReviewInspection(), { events, ruleMet: false });
+  assert.equal(ruleRefused.result, null);
+  assert.equal(ruleRefused.calls.filter((call) => call.includes("POST")).length, 0);
+  assert.equal(first.rules.length, 1);
+  const noReviewNeeded = runReReview(
+    reReviewInspection({ pr: dependabotPr({ state: "OPEN", reviewDecision: "APPROVED" }) }),
+    { events, ruleMet: false },
+  );
+  assert.equal(noReviewNeeded.result.status, "posted");
+  assert.equal(noReviewNeeded.rules.length, 0);
   // A failed or lost POST is recorded; one retry follows on a later run, then no more.
   const failed = runReReview(reReviewInspection(), { events, response: null });
   assert.equal(failed.result.status, "failed");
-  assert.deepEqual(failed.state, { ...failed.state, headSha, attempts: 1, status: "failed" });
+  assert.deepEqual(failed.state.heads[headSha], { attempts: 1, status: "failed" });
   const retry = runReReview(reReviewInspection(), { events, response: null, state: failed.state });
   assert.equal(retry.result.status, "failed");
   assert.equal(retry.result.attempt, 2);
@@ -5065,6 +5215,27 @@ test("the re-review request rechecks the head, records each attempt, and posts a
     { events, state: failed.state },
   );
   assert.equal(seen.result, null);
+  // A head that comes back keeps its own count: A, then B, then A again.
+  const otherHead = "fedcba9876543210";
+  const atB = runReReview(
+    reReviewInspection({ pr: dependabotPr({ state: "OPEN", headRefOid: otherHead }) }),
+    { events, state: first.state },
+  );
+  assert.equal(atB.result.status, "posted");
+  assert.deepEqual(Object.keys(atB.state.heads).sort(), [headSha, otherHead].sort());
+  assert.equal(runReReview(reReviewInspection(), { events, state: atB.state }).result, null);
+  // A local fault before the send uses no attempt; an unrecordable attempt is not sent.
+  const noPayload = runReReview(reReviewInspection(), {
+    events,
+    payloadError: new Error("disk full"),
+  });
+  assert.equal(noPayload.result.status, "failed");
+  assert.match(noPayload.result.reason, /payload could not be written: disk full/);
+  assert.equal(noPayload.writes.length, 0);
+  assert.equal(noPayload.calls.filter((call) => call.includes("POST")).length, 0);
+  const unrecorded = runReReview(reReviewInspection(), { events, recordFails: true });
+  assert.equal(unrecorded.result.status, "failed");
+  assert.equal(unrecorded.calls.filter((call) => call.includes("POST")).length, 0);
   // Sending, even unsuccessfully, uses an action slot; a moved head does not.
   assert.equal(statusConsumesAction("macroscope_rereview_requested"), true);
   assert.equal(statusConsumesAction("macroscope_rereview_failed"), true);
@@ -5093,6 +5264,310 @@ test("the request comment leaves both review fingerprints alone; Macroscope's ap
   assert.notEqual(reviewFreeLaneFingerprint(approved), reviewFreeLaneFingerprint(inspection));
 });
 
+test("the lane check sees the head as it would be after Macroscope's approval", () => {
+  const blocked = withMacroscopeApprovalOfHead(
+    reReviewInspection({
+      pr: dependabotPr({ reviewDecision: "REVIEW_REQUIRED", mergeStateStatus: "BLOCKED" }),
+    }),
+  );
+  assert.equal(blocked.pr.reviewDecision, "APPROVED");
+  assert.equal(blocked.pr.mergeStateStatus, "CLEAN");
+  assert.deepEqual(blocked.reviews.at(-1), {
+    user: { login: "macroscopeapp[bot]" },
+    state: "APPROVED",
+    commit_id: headSha,
+  });
+  // Only a block the missing approval explains is lifted.
+  for (const [reviewDecision, mergeStateStatus] of [
+    ["REVIEW_REQUIRED", "BEHIND"],
+    ["REVIEW_REQUIRED", "DIRTY"],
+    ["APPROVED", "BLOCKED"],
+    ["CHANGES_REQUESTED", "BLOCKED"],
+  ]) {
+    const simulated = withMacroscopeApprovalOfHead(
+      reReviewInspection({ pr: dependabotPr({ reviewDecision, mergeStateStatus }) }),
+    );
+    assert.equal(simulated.pr.mergeStateStatus, mergeStateStatus);
+    assert.equal(
+      simulated.pr.reviewDecision,
+      reviewDecision === "REVIEW_REQUIRED" ? "APPROVED" : reviewDecision,
+    );
+  }
+});
+
+test("a re-review is never asked when the pull request's lane would still refuse it", () => {
+  const titles = skipTitles("Diff unchanged", "No code changes (prior analysis still applies)");
+  const base = (prChanges = {}, changes = {}) => ({
+    pr: dependabotPr({
+      state: "OPEN",
+      reviewDecision: "REVIEW_REQUIRED",
+      mergeStateStatus: "BLOCKED",
+      files: [{ path: "package-lock.json" }],
+      ...prChanges,
+    }),
+    stats: { files: 1, additions: 2, deletions: 2 },
+    checks: skippedMacroscopeChecks(),
+    requiredChecks: [{ name: "Node checks", state: "SUCCESS", bucket: "pass" }],
+    reviews: dismissedEarlierApproval(),
+    reviewThreads: [],
+    conversationComments: [],
+    pullCommits: [signedDependabotCommit()],
+    renamedFrom: [],
+    macroscopeCheckTitles: titles,
+    ...changes,
+  });
+  const passes = (inspection, lanes = {}) =>
+    mergeLaneWouldPass({
+      repo: REPO,
+      number: 7,
+      inspection: withMacroscopeApprovalOfHead(inspection),
+      automergeDependabot: true,
+      automergeMacroscopeLowRisk: true,
+      ...lanes,
+    });
+  // The stalled case: only Macroscope's approval is missing.
+  assert.equal(passes(base()), true);
+  // Without the simulated approval the same lane refuses, so the check is meaningful.
+  assert.equal(
+    mergeLaneWouldPass({
+      repo: REPO,
+      number: 7,
+      inspection: base(),
+      automergeDependabot: true,
+    }),
+    false,
+  );
+  // Blockers an approval does not clear.
+  for (const [label, inspection] of [
+    ["fork", base({ isCrossRepository: true })],
+    ["hard-stop path", base({ files: [{ path: "db/migrations/001.sql" }] })],
+    ["renames unreadable", base({}, { renamedFrom: null })],
+    ["renamed from hard-stop path", base({}, { renamedFrom: ["Dockerfile"] })],
+    [
+      "no Correctness check",
+      base(
+        {},
+        { checks: skippedMacroscopeChecks().filter((check) => !/Correctness/.test(check.name)) },
+      ),
+    ],
+    ["behind", base({ mergeStateStatus: "BEHIND" })],
+    ["conflict", base({ mergeStateStatus: "DIRTY" })],
+    [
+      "major update",
+      base({
+        title: "chore(deps): bump example from 2.0.0 to 3.0.0",
+        commits: [dependabotCommit({ kind: "major", version: "3.0.0" })],
+      }),
+    ],
+    ["pause label", base({ labels: [{ name: "do-not-merge" }] })],
+    [
+      "red checks",
+      base(
+        {},
+        {
+          checks: skippedMacroscopeChecks().map((check) =>
+            check.name === "Node checks" ? { ...check, state: "FAILURE", bucket: "fail" } : check,
+          ),
+        },
+      ),
+    ],
+    [
+      "other skip reason",
+      base(
+        {},
+        { macroscopeCheckTitles: skipTitles("Diff unchanged", "Per-PR cost limit exceeded") },
+      ),
+    ],
+  ]) {
+    assert.equal(passes(inspection), false, label);
+  }
+  // A lane whose merge attempts are used up for this head does not merge either.
+  assert.equal(
+    passes(base(), {
+      mergeState: {
+        headSha,
+        strategy: "dependabot-squash-v2",
+        status: "paused",
+        attempts: 3,
+      },
+    }),
+    false,
+  );
+  // No lane that merges: nothing to ask for.
+  assert.equal(
+    passes(base(), { automergeDependabot: false, automergeMacroscopeLowRisk: false }),
+    false,
+  );
+  // The low-risk lane for a lockfile-only pull request that is not Dependabot's.
+  const human = base({ author: { login: "jaywillingham" }, commits: [] });
+  assert.equal(passes(human, { automergeDependabot: false }), true);
+  assert.equal(passes(human, { automergeMacroscopeLowRisk: false }), false);
+  // The verified lane uses the agent's readiness and that lane's merge attempts.
+  const reviewed = base(
+    { author: { login: "jaywillingham" }, files: [{ path: "src/worker.ts" }], commits: [] },
+    { conversationComments: [fullAgentPass()] },
+  );
+  const verified = (extra = {}) =>
+    passes(reviewed, {
+      verifiedLane: "routine",
+      repairState: { status: "reviewed", reviewedSha: headSha },
+      ...extra,
+    });
+  assert.equal(verified(), true);
+  assert.equal(
+    verified({ mergeState: { headSha, strategy: "agent-routine-squash-v1", status: "merged" } }),
+    false,
+  );
+  const needsChanges = {
+    ...agentPass(),
+    body: agentPass().body.replace("clawsweeper-verdict:pass", "clawsweeper-verdict:needs-changes"),
+  };
+  assert.equal(
+    passes(
+      { ...reviewed, conversationComments: [needsChanges] },
+      { verifiedLane: "routine", repairState: { status: "reviewed", reviewedSha: headSha } },
+    ),
+    false,
+  );
+  // As in reviewItem, a verified lane that wants a review or a repair, or already merged
+  // this head, hands the pull request on to the Dependabot and low-risk lanes.
+  const tracked = {
+    verifiedLane: "routine",
+    repairState: { status: "reviewed", reviewedSha: headSha },
+  };
+  assert.equal(passes(base({}, { conversationComments: [] }), tracked), true);
+  assert.equal(passes(base({}, { conversationComments: [needsChanges] }), tracked), false);
+  assert.equal(
+    passes(base({}, { conversationComments: [fullAgentPass()] }), {
+      ...tracked,
+      mergeState: { headSha, strategy: "agent-routine-squash-v1", status: "merged" },
+    }),
+    true,
+  );
+  // A review-free lane that already merged this head merges nothing more.
+  assert.equal(
+    passes(base(), { mergeState: { headSha, strategy: "dependabot-squash-v2", status: "merged" } }),
+    false,
+  );
+  assert.equal(
+    passes(human, {
+      automergeDependabot: false,
+      mergeState: { headSha, strategy: "macroscope-low-risk-squash-v2", status: "merged" },
+    }),
+    false,
+  );
+});
+
+test("Macroscope's approval meets a review rule only of one approval and no code owner", () => {
+  const classic = (overrides = {}) => ({
+    required_approving_review_count: 1,
+    require_code_owner_reviews: false,
+    dismiss_stale_reviews: true,
+    ...overrides,
+  });
+  const meets = ({ protection = classic(), rules = [[]], threads = [], base = "master" } = {}) => {
+    const calls = [];
+    const result = macroscopeApprovalMeetsReviewRule(
+      REPO,
+      { pr: { baseRefName: base }, reviewThreads: threads },
+      (command, args) => {
+        calls.push(args.join(" "));
+        return args.some((arg) => /\/rules\/branches\//.test(arg)) ? rules : protection;
+      },
+    );
+    return { result, calls };
+  };
+  const ok = meets();
+  assert.equal(ok.result, true);
+  assert.match(
+    ok.calls[0],
+    /repos\/amuzeproducts2\/example\/branches\/master\/protection\/required_pull_request_reviews/,
+  );
+  assert.match(ok.calls[1], /repos\/amuzeproducts2\/example\/rules\/branches\/master/);
+  assert.equal(meets({ protection: classic({ required_approving_review_count: 0 }) }).result, true);
+  // More than one approval, or a code owner, is more than Macroscope can give.
+  assert.equal(
+    meets({ protection: classic({ required_approving_review_count: 2 }) }).result,
+    false,
+  );
+  assert.equal(meets({ protection: classic({ require_code_owner_reviews: true }) }).result, false);
+  const ruleset = (parameters) => [[{ type: "pull_request", parameters }]];
+  assert.equal(meets({ rules: ruleset({ required_approving_review_count: 1 }) }).result, true);
+  assert.equal(meets({ rules: ruleset({ required_approving_review_count: 2 }) }).result, false);
+  assert.equal(
+    meets({
+      rules: ruleset({ required_approving_review_count: 1, require_code_owner_review: true }),
+    }).result,
+    false,
+  );
+  assert.equal(meets({ rules: [[{ type: "required_signatures" }]] }).result, true);
+  // A rule asking for resolved threads holds only when every thread is resolved.
+  const threadRule = ruleset({
+    required_approving_review_count: 1,
+    required_review_thread_resolution: true,
+  });
+  assert.equal(meets({ rules: threadRule, threads: [{ isResolved: true }] }).result, true);
+  assert.equal(meets({ rules: threadRule, threads: [{ isResolved: false }] }).result, false);
+  // Unreadable or missing rules prove nothing.
+  for (const protection of [
+    null,
+    { message: "Not Found" },
+    classic({ required_approving_review_count: "1" }),
+  ]) {
+    assert.equal(meets({ protection }).result, false, JSON.stringify(protection));
+  }
+  for (const rules of [null, {}, [null], [[{}], "x"]]) {
+    assert.equal(meets({ rules }).result, false, JSON.stringify(rules));
+  }
+  assert.equal(meets({ base: "" }).result, false);
+  // Branch names are passed encoded.
+  assert.match(meets({ base: "release/2026" }).calls[0], /branches\/release%2F2026\/protection/);
+});
+
+test("the per-head record survives other heads and an unreadable one counts as used up", () => {
+  const dir = mkdtempSync(join(tmpdir(), "clawsweeper-rereview-"));
+  const path = join(dir, "record.json");
+  assert.deepEqual(readMacroscopeReReviewState(REPO, 7, path), { heads: {} });
+  assert.equal(
+    writeMacroscopeReReviewHead(REPO, 7, "a1", { attempts: 1, status: "posted" }, path),
+    true,
+  );
+  assert.equal(
+    writeMacroscopeReReviewHead(REPO, 7, "b2", { attempts: 1, status: "failed" }, path),
+    true,
+  );
+  const state = readMacroscopeReReviewState(REPO, 7, path);
+  assert.deepEqual(Object.keys(state.heads).sort(), ["a1", "b2"]);
+  assert.equal(state.heads.a1.status, "posted");
+  assert.equal(state.heads.b2.attempts, 1);
+  for (const corrupt of [
+    "{not json",
+    "[]",
+    '{"heads": []}',
+    '{"other": 1}',
+    "null",
+    '{"heads": {"a1": {"attempts": "bad", "status": "failed"}}}',
+    '{"heads": {"a1": {"attempts": 0, "status": "failed"}}}',
+    '{"heads": {"a1": {"attempts": 1.5, "status": "failed"}}}',
+    '{"heads": {"a1": {"attempts": 1, "status": "unknown"}}}',
+    '{"heads": {"a1": null}}',
+    '{"heads": {"a1": {"attempts": 1, "status": "posted"}, "b2": {"status": "failed"}}}',
+  ]) {
+    writeFileSync(path, corrupt);
+    assert.deepEqual(
+      readMacroscopeReReviewState(REPO, 7, path),
+      { unreadable: true, heads: {} },
+      corrupt,
+    );
+    // Nothing overwrites an unreadable record.
+    assert.equal(
+      writeMacroscopeReReviewHead(REPO, 7, "a1", { attempts: 1, status: "posted" }, path),
+      false,
+    );
+    assert.equal(readFileSync(path, "utf8"), corrupt);
+  }
+});
+
 test("reviewItem asks for the re-review before any lane and stops there", () => {
   const runner = readFileSync(
     new URL("../scripts/amuze-fallback-runner.mjs", import.meta.url),
@@ -5101,13 +5576,20 @@ test("reviewItem asks for the re-review before any lane and stops there", () => 
   const reviewStart = runner.indexOf("function reviewItem(");
   const reviewEnd = runner.indexOf("function statusMakesProgress(", reviewStart);
   const reviewImplementation = runner.slice(reviewStart, reviewEnd);
-  const request = reviewImplementation.indexOf(
-    "requestMacroscopeReReview({ repo, number, inspection })",
-  );
+  const request = reviewImplementation.indexOf("requestMacroscopeReReview(");
   assert.ok(request > reviewImplementation.indexOf("const inspection = inspectPr(repo, number);"));
   assert.ok(request < reviewImplementation.indexOf("autoMergeVerifiedPr("));
   assert.ok(request < reviewImplementation.indexOf("autoMergeDependabotPr("));
   assert.match(reviewImplementation, /if \(reReview\) \{/);
+  // The lane it asks is the one this pull request is dispatched to below.
+  assert.ok(request > reviewImplementation.indexOf("const verifiedLane ="));
+  assert.match(reviewImplementation, /laneWouldPass: \(candidate\) =>\s+mergeLaneWouldPass\(/);
+  // A failed request counts as a failed action in the run's outcome.
+  const loopStart = runner.indexOf("const result = reviewItem({");
+  assert.match(
+    runner.slice(loopStart, loopStart + 1500),
+    /"macroscope_rereview_failed"\]\.includes\(\s*status,?\s*\)/,
+  );
   assert.match(reviewImplementation, /status: MACROSCOPE_REREVIEW_STATUS\[reReview\.status\]/);
   // Blockers stored under the previous lane rules are judged again once.
   const fingerprintStart = runner.indexOf("function reviewFreeLaneFingerprint(");

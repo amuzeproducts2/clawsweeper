@@ -116,16 +116,40 @@ Macroscope had approved the exact head.
   period) now counts as coverage **only when** Macroscope's latest review of the
   exact head is an approval. Without that approval it stays incomplete. Other
   skip titles are unchanged, and GitHub's own review requirement still applies.
+- The title counts only when every Macroscope run of that check on the head was
+  skipped with that same title. Runs that disagree (an older "Diff unchanged"
+  beside a spend-cap skip, a run in progress, a run that passed) leave the skip
+  unexplained, so it stays incomplete.
 - Where the branch dismisses stale approvals, the rebase also dismisses
   Macroscope's approval, and Macroscope does not approve the new head unasked.
   The runner then posts `@macroscope-app review` (Macroscope's documented
-  trigger) once per head, with a hidden marker so a rerun never repeats it. It
-  does so only when Macroscope approved an earlier commit of the pull request,
-  skipped this head with one of the titles above, has not reviewed this head at
-  all, and no Macroscope check is pending, failed or declined; the live head is
-  read again just before posting. The request uses one of the run's action
-  slots, and that run does nothing else with the pull request. Macroscope then
-  decides afresh; the runner still needs its exact-head approval to merge.
+  trigger), but only when:
+  - the pull request's own merge lane (the verified lane, the Dependabot lane or
+    the low-risk lane, chosen as the runner dispatches it) would merge the head
+    if Macroscope approved it, following the runner's own hand-offs between
+    lanes and including each lane's "already merged" skip and merge-attempt
+    budget. Forks, hard-stop paths, unreadable renames, a missing Correctness
+    check, a branch that is behind or conflicted, and any other remaining
+    blocker mean no request. Where GitHub still requires a review, the base
+    branch's review rules (branch protection and branch rules, both readable)
+    must ask for at most one approval and no code owner;
+  - Macroscope skipped this head as already reviewed, has not reviewed this head
+    at all, and approved an earlier commit (a review that now shows `DISMISSED`
+    must be proven an approval by its `review_dismissed` event);
+  - it has not already asked for this head: neither its own marker comment
+    (trusted author, exact repository, pull request and head) nor its local
+    record says so.
+- The local record keeps one entry per head, so a branch that moves away and
+  back keeps its count; a record that exists but cannot be read counts as used
+  up and is never overwritten (so does any entry without a whole attempt count
+  and a known status). At most two attempts per head, the attempt recorded
+  before each POST and after the payload is prepared. The pull request is read
+  again just before posting and every condition above is checked on that copy;
+  if it closed, moved or changed, nothing is sent and no action slot is used,
+  and if it cannot be read the request counts as failed. A request that was
+  sent (or failed) uses one of the run's action slots, ends that visit, and a
+  failed one counts as a failed action in the run's outcome. Macroscope then decides afresh; the
+  runner still needs its exact-head approval to merge.
   `CLAWSWEEPER_MACROSCOPE_REREVIEW=0` turns the request off.
 
 ## Expected effect
