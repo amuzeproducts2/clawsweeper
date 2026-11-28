@@ -91,6 +91,8 @@ Other details:
 - A skipped Correctness check counts as coverage only when Macroscope's own check
   title says it reviewed no code. A skip for any other reason (for example a
   spend cap) stays pending, as `docs/amuze-autonomous-pr-evidence.md` requires.
+  The one addition is a skip saying the push holds nothing Macroscope has not
+  already reviewed; see "Skips after a rebase" below.
 - Pauses that only restate the pull request's current shape (draft, fork, label,
   path, major update) are re-evaluated every cycle, so changing the cause or the
   rule releases them. Escalations and permission failures stay until the head
@@ -100,6 +102,31 @@ Other details:
   after deployment re-evaluates them instead of replaying the old reason.
 - The runner checkpoints a repair's commit before pushing it, so a crash between
   push and the state write cannot reset the per-pull-request repair budget.
+
+### Skips after a rebase (added after 2026-11-28)
+
+When Dependabot rebases a pull request after a sibling merged, the diff is the
+same and Macroscope skips its Correctness and Approvability checks with one of
+these titles: "Diff unchanged", "No code changes (prior analysis still
+applies)", "All code in this push has already been reviewed." The runner used
+to treat those skips as incomplete coverage and waited forever, even when
+Macroscope had approved the exact head.
+
+- Such a skip (either check, matched exactly apart from case and a final
+  period) now counts as coverage **only when** Macroscope's latest review of the
+  exact head is an approval. Without that approval it stays incomplete. Other
+  skip titles are unchanged, and GitHub's own review requirement still applies.
+- Where the branch dismisses stale approvals, the rebase also dismisses
+  Macroscope's approval, and Macroscope does not approve the new head unasked.
+  The runner then posts `@macroscope-app review` (Macroscope's documented
+  trigger) once per head, with a hidden marker so a rerun never repeats it. It
+  does so only when Macroscope approved an earlier commit of the pull request,
+  skipped this head with one of the titles above, has not reviewed this head at
+  all, and no Macroscope check is pending, failed or declined; the live head is
+  read again just before posting. The request uses one of the run's action
+  slots, and that run does nothing else with the pull request. Macroscope then
+  decides afresh; the runner still needs its exact-head approval to merge.
+  `CLAWSWEEPER_MACROSCOPE_REREVIEW=0` turns the request off.
 
 ## Expected effect
 
@@ -190,6 +217,13 @@ Found but not changed here, because they predate this change (follow-ups):
   anything it changes needs green CI and a fresh review before a merge.
 - A repository with no Macroscope checks at all still waits, because nothing
   shows that Macroscope has finished.
+- An "already reviewed" skip trusts Macroscope's statement that its earlier
+  analysis covers the new head. It is accepted only beside Macroscope's own
+  exact-head approval, so the trust is no wider than that approval.
+- The re-review request cannot approve anything; it only asks Macroscope to look
+  again. If a person dismissed Macroscope's approval of an older commit by hand,
+  a later head may still get the request; Macroscope's fresh verdict decides, and
+  a person can request changes to stop the merge.
 - This repository's own `.macroscope/approvability.md` tells Macroscope not to
   approve changes to ClawSweeper's merge gates. This change is one, so it needs a
   person's go-ahead to merge; that rule is left as it is.

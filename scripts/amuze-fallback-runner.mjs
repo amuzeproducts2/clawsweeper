@@ -1897,10 +1897,10 @@ function touchedPaths(inspection) {
   ];
 }
 
-// Titles of Macroscope's check runs on the head, read only when its Correctness
-// check was skipped: the title is the only place that says why.
+// Titles of Macroscope's check runs on the head, read only when its Correctness or
+// Approvability check was skipped: the title is the only place that says why.
 function macroscopeCheckTitles(repo, headSha, checks, execute = runJsonBestEffort) {
-  if (!checks.some((check) => isMacroscopeCorrectnessCheck(check) && isSkippedCheck(check))) {
+  if (!checks.some((check) => isMacroscopeReviewCheck(check) && isSkippedCheck(check))) {
     return {};
   }
   const value = execute(
@@ -2104,6 +2104,25 @@ function macroscopeReviewedNoCode(check, checkTitles = {}) {
     isSkippedCheck(check) &&
     /^No code objects were reviewed\.?$/i.test(String(checkTitles?.[check?.name] ?? "").trim())
   );
+}
+
+// Macroscope also skips its checks when a push brings nothing it has not already
+// reviewed, typically a Dependabot rebase after a sibling PR merged. Such a skip says
+// only that an earlier analysis carries over, so it counts as coverage solely beside
+// Macroscope's own approval of this exact head (see macroscopeApprovalBlocker).
+const MACROSCOPE_ALREADY_REVIEWED_TITLES = new Set([
+  "diff unchanged",
+  "no code changes (prior analysis still applies)",
+  "all code in this push has already been reviewed",
+]);
+
+function macroscopeSkippedAsAlreadyReviewed(check, checkTitles = {}) {
+  if (!isSkippedCheck(check)) return false;
+  const title = String(checkTitles?.[check?.name] ?? "")
+    .trim()
+    .replace(/\.$/, "")
+    .toLowerCase();
+  return MACROSCOPE_ALREADY_REVIEWED_TITLES.has(title);
 }
 
 const SEMVER_RANK = { patch: 1, minor: 2, major: 3 };
@@ -2521,16 +2540,23 @@ function macroscopeApprovalBlocker(
   if (declined) {
     return `Macroscope declined to approve this head (${declined.name}: ${declined.state})`;
   }
+  const latestReview = latestExactHeadMacroscopeReview(pr, reviews);
+  // An "already reviewed" skip is coverage only when Macroscope approved this exact
+  // head: the approval is its proof that the carried-over analysis covers it.
+  const approvedHead = latestReview?.state === "APPROVED";
+  const coveredBySkip = (check) =>
+    approvedHead && macroscopeSkippedAsAlreadyReviewed(check, checkTitles);
   const incompleteCoverage = [
-    ...correctnessChecks.filter((check) => !macroscopeReviewedNoCode(check, checkTitles)),
-    ...approvabilityChecks,
+    ...correctnessChecks.filter(
+      (check) => !macroscopeReviewedNoCode(check, checkTitles) && !coveredBySkip(check),
+    ),
+    ...approvabilityChecks.filter((check) => !coveredBySkip(check)),
   ].find((check) => !checkPassed(check));
   if (incompleteCoverage)
     return `Macroscope coverage incomplete (${incompleteCoverage.name}: ${incompleteCoverage.state})`;
 
   void conversationComments;
-  const latestReview = latestExactHeadMacroscopeReview(pr, reviews);
-  if (latestReview?.state === "APPROVED") return reviewDecisionBlocker(pr);
+  if (approvedHead) return reviewDecisionBlocker(pr);
   // An explicit refusal binds even where nothing else would (no Approvability check,
   // no review requirement on the branch).
   if (latestReview?.state === "CHANGES_REQUESTED") {
@@ -2553,6 +2579,215 @@ function macroscopeApprovalBlocker(
   }
   if (!latestReview) return "missing exact-head Macroscope approval";
   return `latest exact-head Macroscope review is ${latestReview.state}`;
+}
+
+// After a rebase of a PR Macroscope approved earlier, Macroscope may skip both checks
+// as "already reviewed" without approving the new head. Where GitHub dismissed the old
+// approval as stale, nothing moves again: the gate above needs an exact-head approval
+// and Macroscope will not give one unasked. Its documented trigger is a
+// "@macroscope-app review" comment. ClawSweeper asks only when Macroscope's approval is
+// the one thing still missing, at most twice per head (a second time only when the
+// first request is not visible), and never approves anything itself: the gate still
+// needs Macroscope's own exact-head approval.
+const MACROSCOPE_REREVIEW_MARKER = "clawsweeper-macroscope-rereview";
+const MACROSCOPE_REREVIEW_MAX_ATTEMPTS_PER_HEAD = 2;
+
+function macroscopeReReviewMarker(repo, number, headSha) {
+  return `<!-- ${MACROSCOPE_REREVIEW_MARKER} repo=${repo} item=${number} sha=${headSha} -->`;
+}
+
+function macroscopeReReviewStatePath(repo, number) {
+  return join(artifactRoot, "macroscope-rereview", `${repoSlug(repo)}-${number}.json`);
+}
+
+function readMacroscopeReReviewState(repo, number) {
+  return readJsonFile(macroscopeReReviewStatePath(repo, number), {});
+}
+
+function writeMacroscopeReReviewState(repo, number, value) {
+  const path = macroscopeReReviewStatePath(repo, number);
+  ensureDir(dirname(path));
+  atomicWriteJson(path, { ...value, at: new Date().toISOString() });
+}
+
+// The runner's own request for this exact repository, pull request and head.
+function macroscopeReReviewRequested(conversationComments, repo, number, headSha) {
+  const marker = macroscopeReReviewMarker(repo, number, headSha);
+  return (conversationComments ?? []).some(
+    (comment) =>
+      typeof comment?.body === "string" &&
+      comment.body.includes(marker) &&
+      trustedReviewComment(comment),
+  );
+}
+
+// "active": Macroscope's approval of an older commit still stands. "dismissed": GitHub
+// dismissed it, and the dismissal event proves it was an approval. "unproven": only
+// dismissed reviews exist and their original state has not been read. null: Macroscope
+// never approved an older commit.
+function macroscopeEarlierApproval(pr, reviews, dismissedApprovalIds = null) {
+  const older = (reviews ?? []).filter(
+    (review) =>
+      isMacroscopeBotLogin(review.user?.login) &&
+      review.commit_id &&
+      review.commit_id !== pr.headRefOid,
+  );
+  if (older.some((review) => review.state === "APPROVED")) return "active";
+  const dismissed = older.filter((review) => review.state === "DISMISSED");
+  if (!dismissed.length) return null;
+  if (dismissedApprovalIds === null) return "unproven";
+  return dismissed.some((review) => dismissedApprovalIds.has(String(review.id)))
+    ? "dismissed"
+    : null;
+}
+
+// A dismissed review shows only as DISMISSED; the dismissal event keeps what it was.
+// Unreadable events prove nothing, so they return an empty set.
+function macroscopeDismissedApprovalIds(repo, number, execute = runJsonBestEffort) {
+  const pages = execute(
+    "gh",
+    ["api", "--paginate", "--slurp", `repos/${repo}/issues/${number}/events?per_page=100`],
+    null,
+  );
+  const ids = new Set();
+  if (!Array.isArray(pages) || !pages.every(Array.isArray)) return ids;
+  for (const event of pages.flat()) {
+    const review = event?.dismissed_review;
+    if (
+      event?.event === "review_dismissed" &&
+      String(review?.state ?? "").toLowerCase() === "approved" &&
+      review?.review_id != null
+    ) {
+      ids.add(String(review.review_id));
+    }
+  }
+  return ids;
+}
+
+// Whether a re-review request is due: { reason, proofNeeded } or null. It is due only
+// when Macroscope's exact-head approval is all that stands between this head and the
+// review-free gate, so red checks, pause labels, open threads and adverse agent
+// verdicts keep their own lanes.
+function macroscopeReReviewDecision(
+  inspection,
+  { repo, number, state = {}, dismissedApprovalIds = null } = {},
+) {
+  if (process.env.CLAWSWEEPER_MACROSCOPE_REREVIEW === "0") return null;
+  const { pr, checks = [], reviews, conversationComments, reviewThreads } = inspection ?? {};
+  const checkTitles = inspection?.macroscopeCheckTitles ?? {};
+  if (!pr?.headRefOid || pr.isDraft || pr.closed === true) return null;
+  if (pr.state && pr.state !== "OPEN") return null;
+  const labels = (pr.labels ?? []).map((label) => label?.name).filter(Boolean);
+  if (labels.some((label) => RISK_LABEL_PATTERN.test(label))) return null;
+  if (pr.reviewDecision === "CHANGES_REQUESTED") return null;
+  if (inspection.requiredChecksUnavailable === true) return null;
+  if (!allRequiredSignalsGreen(checks, inspection.requiredChecks ?? null)) return null;
+  if (actionableReviewThreads(reviewThreads ?? []).length) return null;
+  const verdict = latestExactHeadAgentVerdict(pr, conversationComments);
+  if (verdict && (verdict.escalation || verdict.verdict !== "pass")) return null;
+  const reviewChecks = checks.filter(isMacroscopeReviewCheck);
+  if (!reviewChecks.length) return null;
+  // Every review check either passed or was skipped as already reviewed (or, for
+  // Correctness, as having no code). Pending, failed, declined or otherwise skipped
+  // checks mean a fresh approval would not be enough, or Macroscope is still working.
+  const settled = reviewChecks.every(
+    (check) =>
+      checkPassed(check) ||
+      macroscopeSkippedAsAlreadyReviewed(check, checkTitles) ||
+      (isMacroscopeCorrectnessCheck(check) && macroscopeReviewedNoCode(check, checkTitles)),
+  );
+  if (!settled) return null;
+  const skipped = reviewChecks.filter((check) =>
+    macroscopeSkippedAsAlreadyReviewed(check, checkTitles),
+  );
+  if (!skipped.length) return null;
+  // Any Macroscope review of this exact head (approval, refusal, or a dismissal someone
+  // made by hand) is its answer for this head.
+  if (latestExactHeadMacroscopeReview(pr, reviews)) return null;
+  if (macroscopeReReviewRequested(conversationComments, repo, number, pr.headRefOid)) {
+    return null;
+  }
+  if (
+    state?.headSha === pr.headRefOid &&
+    (state.status === "posted" ||
+      Number(state.attempts ?? 0) >= MACROSCOPE_REREVIEW_MAX_ATTEMPTS_PER_HEAD)
+  ) {
+    return null;
+  }
+  const earlier = macroscopeEarlierApproval(pr, reviews, dismissedApprovalIds);
+  if (!earlier) return null;
+  return {
+    proofNeeded: earlier === "unproven",
+    reason: `Macroscope skipped exact head ${pr.headRefOid} as already reviewed (${skipped
+      .map((check) => `${check.name}: ${checkTitles[check.name]}`)
+      .join("; ")}) after approving an earlier commit, and has not approved this head`,
+  };
+}
+
+function macroscopeReReviewBody(repo, number, headSha) {
+  // The mention stays alone on the first line, exactly as Macroscope documents it.
+  return ["@macroscope-app review", "", macroscopeReReviewMarker(repo, number, headSha)].join("\n");
+}
+
+// Returns null when no request is due; otherwise { status, posted, ... } where status is
+// "posted", "failed" (a POST was attempted; it uses an action slot either way) or
+// "superseded" (the live head moved before posting; nothing was sent).
+function requestMacroscopeReReview(
+  { repo, number, inspection },
+  {
+    execute = runJsonBestEffort,
+    liveIdentity = currentPullRequestIdentity,
+    payloadPath = commentPayloadPath,
+    readState = readMacroscopeReReviewState,
+    writeState = writeMacroscopeReReviewState,
+    dismissedApprovalIds = macroscopeDismissedApprovalIds,
+  } = {},
+) {
+  const state = readState(repo, number);
+  let decision = macroscopeReReviewDecision(inspection, { repo, number, state });
+  if (decision?.proofNeeded) {
+    decision = macroscopeReReviewDecision(inspection, {
+      repo,
+      number,
+      state,
+      dismissedApprovalIds: dismissedApprovalIds(repo, number, execute),
+    });
+  }
+  if (!decision || decision.proofNeeded) return null;
+  const { pr } = inspection;
+  // Recheck the live head right before posting, as the review comments do.
+  let live = null;
+  try {
+    live = liveIdentity(repo, number);
+  } catch {
+    live = null;
+  }
+  if (live?.state !== "OPEN" || live?.headRefOid !== pr.headRefOid) {
+    return { status: "superseded", posted: false, reason: "pull request head changed" };
+  }
+  const attempt = (state?.headSha === pr.headRefOid ? Number(state.attempts ?? 0) : 0) + 1;
+  // Recorded before the POST, so a crash or a lost response cannot reset the budget.
+  writeState(repo, number, { headSha: pr.headRefOid, attempts: attempt, status: "attempted" });
+  const body = macroscopeReReviewBody(repo, number, pr.headRefOid);
+  const payload = payloadPath(repo, `${number}-macroscope-rereview`, body);
+  const response = execute(
+    "gh",
+    ["api", `repos/${repo}/issues/${number}/comments`, "--method", "POST", "--input", payload],
+    null,
+  );
+  const posted = Boolean(response?.id);
+  writeState(repo, number, {
+    headSha: pr.headRefOid,
+    attempts: attempt,
+    status: posted ? "posted" : "failed",
+  });
+  return {
+    status: posted ? "posted" : "failed",
+    posted,
+    attempt,
+    reason: decision.reason,
+    headSha: pr.headRefOid,
+  };
 }
 
 function macroscopeApprovabilityDisabled(repo) {
@@ -2767,10 +3002,16 @@ function autoMergeMacroscopeLowRiskBlockerFromInspection(inspection) {
 // The review-free lanes cache a blocker until these inputs change. Beyond the review
 // fingerprint, they also read GitHub's merge state and evidence fetched separately.
 // (A separate hash keeps mergeSignalFingerprint, and with it review quiescence, as is.)
+// Bumped when the lanes' rules change, so a blocker stored under older rules is judged
+// again once. The strategy names stay, which keeps each head's merge-attempt count.
+// 2: an "already reviewed" Macroscope skip counts beside an exact-head approval.
+const REVIEW_FREE_LANE_RULES = 2;
+
 function reviewFreeLaneFingerprint(inspection) {
   return createHash("sha256")
     .update(
       JSON.stringify({
+        rules: REVIEW_FREE_LANE_RULES,
         signals: mergeSignalFingerprint(inspection),
         title: inspection.pr?.title ?? null,
         updateClass: isDependabotPullRequest(inspection.pr)
@@ -4377,6 +4618,16 @@ function reviewItem({
   const common = ["--target-repo", repo, "--items-dir", itemsDir, "--item-number", String(number)];
   const codexEnabled = process.env.CLAWSWEEPER_ENABLE_CODEX_REVIEW !== "0";
   const inspection = inspectPr(repo, number);
+  // When Macroscope's exact-head approval is the only thing missing and Macroscope
+  // skipped this head, ask for it and leave the pull request until the next run.
+  const reReview = requestMacroscopeReReview({ repo, number, inspection });
+  if (reReview) {
+    return {
+      mode: "macroscope-rereview",
+      reReview,
+      status: MACROSCOPE_REREVIEW_STATUS[reReview.status],
+    };
+  }
   const verifiedState = effectiveRepairState(
     readRepairState(repo, number),
     inspection.pr.headRefOid,
@@ -4792,11 +5043,19 @@ function statusMakesProgress(status) {
     "repair_merged",
     "routine_merged",
     "repair_pushed",
+    "macroscope_rereview_requested",
   ].includes(status);
 }
 
+const MACROSCOPE_REREVIEW_STATUS = {
+  posted: "macroscope_rereview_requested",
+  failed: "macroscope_rereview_failed",
+  superseded: "macroscope_rereview_superseded",
+};
+
 function statusConsumesAction(status) {
   return ![
+    "macroscope_rereview_superseded",
     "agent_review_unchanged",
     "agent_review_retry_exhausted",
     "merge_retry_exhausted",
@@ -5396,6 +5655,14 @@ export {
   listRepos,
   loopStateRequiresTurn,
   macroscopeApprovalBlocker,
+  macroscopeReReviewBody,
+  macroscopeDismissedApprovalIds,
+  macroscopeEarlierApproval,
+  macroscopeReReviewDecision,
+  macroscopeReReviewRequested,
+  macroscopeSkippedAsAlreadyReviewed,
+  requestMacroscopeReReview,
+  statusMakesProgress,
   maxRepositoryServiceAgeSeconds,
   mergeProgressionFlags,
   mergeReceiptRecord,
