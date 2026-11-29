@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  rmSync,
   readdirSync,
   statSync,
   symlinkSync,
@@ -60,6 +61,8 @@ import {
   macroscopeReReviewRequested,
   macroscopeSkippedAsAlreadyReviewed,
   requestMacroscopeReReview,
+  runJsonWithReceipt,
+  sanitizeCommandDiagnostic,
   statusMakesProgress,
   maxRepositoryServiceAgeSeconds,
   mergeProgressionFlags,
@@ -5062,6 +5065,13 @@ function runReReview(inspection, options = {}) {
         if (args.some((arg) => /\/events/.test(arg))) return options.events ?? [[]];
         return "response" in options ? options.response : { id: 9 };
       },
+      post: (command, args) => {
+        calls.push([command, ...args]);
+        if (options.postError) throw options.postError;
+        if ("sent" in options) return options.sent;
+        const value = "response" in options ? options.response : { id: 9 };
+        return { value, failure: null };
+      },
       reinspect: () => {
         if (fresh instanceof Error) throw fresh;
         return fresh;
@@ -5202,7 +5212,19 @@ test("the re-review request rechecks the head, records each attempt, and posts a
   // A failed or lost POST is recorded; one retry follows on a later run, then no more.
   const failed = runReReview(reReviewInspection(), { events, response: null });
   assert.equal(failed.result.status, "failed");
-  assert.deepEqual(failed.state.heads[headSha], { attempts: 1, status: "failed" });
+  const unconfirmed = {
+    kind: "unconfirmed",
+    exitStatus: null,
+    signal: null,
+    errorCode: null,
+    stderr: "",
+  };
+  assert.deepEqual(failed.result.failure, unconfirmed);
+  assert.deepEqual(failed.state.heads[headSha], {
+    attempts: 1,
+    status: "failed",
+    failure: unconfirmed,
+  });
   const retry = runReReview(reReviewInspection(), { events, response: null, state: failed.state });
   assert.equal(retry.result.status, "failed");
   assert.equal(retry.result.attempt, 2);
@@ -5242,6 +5264,133 @@ test("the re-review request rechecks the head, records each attempt, and posts a
   assert.equal(statusConsumesAction("macroscope_rereview_superseded"), false);
   assert.equal(statusMakesProgress("macroscope_rereview_requested"), true);
   assert.equal(statusMakesProgress("macroscope_rereview_failed"), false);
+});
+
+test("a failed re-review POST keeps a sanitized receipt in the result and the per-head record", (t) => {
+  withReReviewEnabled(t);
+  const events = [
+    [{ event: "review_dismissed", dismissed_review: { state: "approved", review_id: 501 } }],
+  ];
+  const secret = `ghp_${"a".repeat(36)}`;
+  const denied = runReReview(reReviewInspection(), {
+    events,
+    sent: {
+      value: null,
+      failure: {
+        kind: "exit",
+        exitStatus: 1,
+        signal: null,
+        errorCode: null,
+        stderr: `gh: Resource not accessible by integration (HTTP 403)\n  Authorization: Bearer ${secret}\u0007`,
+      },
+    },
+  });
+  const receipt = {
+    kind: "exit",
+    exitStatus: 1,
+    signal: null,
+    errorCode: null,
+    stderr:
+      "gh: Resource not accessible by integration (HTTP 403) Authorization: Bearer [redacted-token]",
+  };
+  assert.equal(denied.result.status, "failed");
+  assert.equal(denied.result.posted, false);
+  assert.equal(denied.result.attempt, 1);
+  assert.deepEqual(denied.result.failure, receipt);
+  assert.match(denied.result.reason, /gh exited 1: gh: Resource not accessible by integration/);
+  assert.equal(JSON.stringify(denied).includes(secret), false);
+  // Reserved first, then replaced by the failed record carrying the receipt.
+  assert.deepEqual(
+    denied.writes.map((write) => write.status),
+    ["attempted", "failed"],
+  );
+  assert.deepEqual(denied.state.heads[headSha], {
+    attempts: 1,
+    status: "failed",
+    failure: receipt,
+  });
+
+  // Timeouts, a thrown executor and an id-less success are each told apart.
+  const timedOut = runReReview(reReviewInspection(), {
+    events,
+    sent: { value: null, failure: { kind: "timeout", errorCode: "ETIMEDOUT", stderr: "" } },
+  });
+  assert.equal(timedOut.result.failure.kind, "timeout");
+  assert.equal(timedOut.result.failure.errorCode, "ETIMEDOUT");
+  assert.match(timedOut.result.reason, /gh timed out/);
+  const thrown = runReReview(reReviewInspection(), {
+    events,
+    postError: new Error("spawn EACCES"),
+  });
+  assert.equal(thrown.result.status, "failed");
+  assert.equal(thrown.result.failure.kind, "spawn-error");
+  assert.equal(thrown.result.failure.stderr, "spawn EACCES");
+  assert.equal(thrown.state.heads[headSha].status, "failed");
+  const noId = runReReview(reReviewInspection(), { events, sent: { value: {}, failure: null } });
+  assert.equal(noId.result.failure.kind, "unconfirmed");
+  assert.match(noId.result.reason, /no comment id/);
+  // An unknown failure shape from an executor is never saved as-is.
+  const odd = runReReview(reReviewInspection(), {
+    events,
+    sent: { value: null, failure: { kind: "weird", exitStatus: "1", stderr: "x".repeat(900) } },
+  });
+  assert.equal(odd.result.failure.kind, "unconfirmed");
+  assert.equal(odd.result.failure.exitStatus, null);
+  assert.equal(odd.result.failure.stderr.length, 500);
+  // A posted request carries no failure.
+  const ok = runReReview(reReviewInspection(), { events });
+  assert.equal(ok.result.status, "posted");
+  assert.equal("failure" in ok.result, false);
+  assert.deepEqual(ok.state.heads[headSha], { attempts: 1, status: "posted" });
+});
+
+test("the receipt executor classifies real command failures and the record round-trips", (t) => {
+  const exit = runJsonWithReceipt(process.execPath, [
+    "-e",
+    'process.stderr.write("HTTP 403: token ghp_" + "b".repeat(36)); process.exit(3)',
+  ]);
+  assert.equal(exit.value, null);
+  assert.equal(exit.failure.kind, "exit");
+  assert.equal(exit.failure.exitStatus, 3);
+  assert.equal(exit.failure.stderr, "HTTP 403: token [redacted-token]");
+  const missing = runJsonWithReceipt("/nonexistent/clawsweeper-gh", []);
+  assert.equal(missing.failure.kind, "spawn-error");
+  assert.equal(missing.failure.errorCode, "ENOENT");
+  const slow = runJsonWithReceipt(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {
+    timeoutMs: 200,
+  });
+  assert.equal(slow.failure.kind, "timeout");
+  const garbled = runJsonWithReceipt(process.execPath, ["-e", 'process.stdout.write("not json")']);
+  assert.equal(garbled.failure.kind, "invalid-json");
+  const good = runJsonWithReceipt(process.execPath, [
+    "-e",
+    "process.stdout.write(JSON.stringify({ id: 9 }))",
+  ]);
+  assert.deepEqual(good, { value: { id: 9 }, failure: null });
+  assert.equal(sanitizeCommandDiagnostic(`a\n\tb  xoxb-${"1".repeat(12)}`), "a b [redacted-token]");
+
+  // The persisted record with a receipt is readable; a malformed receipt counts as used up.
+  const dir = mkdtempSync(join(tmpdir(), "rereview-receipt-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "state.json");
+  assert.equal(
+    writeMacroscopeReReviewHead(
+      REPO,
+      7,
+      "c3",
+      { attempts: 1, status: "failed", failure: exit.failure },
+      path,
+    ),
+    true,
+  );
+  const saved = readMacroscopeReReviewState(REPO, 7, path);
+  assert.deepEqual(saved.heads.c3.failure, exit.failure);
+  assert.equal(saved.unreadable, undefined);
+  writeFileSync(
+    path,
+    JSON.stringify({ heads: { c3: { attempts: 1, status: "failed", failure: { kind: "nope" } } } }),
+  );
+  assert.equal(readMacroscopeReReviewState(REPO, 7, path).unreadable, true);
 });
 
 test("the request comment leaves both review fingerprints alone; Macroscope's approval moves them", () => {

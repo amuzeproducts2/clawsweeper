@@ -244,6 +244,10 @@ Found but not changed here, because they predate this change (follow-ups):
 - An "already reviewed" skip trusts Macroscope's statement that its earlier
   analysis covers the new head. It is accepted only beside Macroscope's own
   exact-head approval, so the trust is no wider than that approval.
+- A re-review request that fails keeps a receipt in its result and in the per-head record:
+  the failure class (exit, timeout, signal, could not start, unreadable output, or no comment
+  id), the exit status, and a short stderr excerpt with tokens masked. A used-up attempt can
+  then be diagnosed instead of only reading `failed`.
 - The re-review request cannot approve anything; it only asks Macroscope to look
   again. If a person dismissed Macroscope's approval of an older commit by hand,
   a later head may still get the request; Macroscope's fresh verdict decides, and

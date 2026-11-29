@@ -105,6 +105,46 @@ function runJsonBestEffort(command, args, fallback, options = {}) {
   }
 }
 
+// Credentials never belong in a saved receipt: tokens and bearer values are masked,
+// control characters dropped, and the text kept short.
+function sanitizeCommandDiagnostic(value, limit = 500) {
+  return String(value ?? "")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, "[redacted-token]")
+    .replace(/\bxox[abeprs]-[A-Za-z0-9-]{8,}/g, "[redacted-token]")
+    .replace(/\b(Bearer|token)\s+[A-Za-z0-9._~+/=-]{16,}/gi, "$1 [redacted-token]")
+    .replace(/\s+/g, " ")
+    .replace(/\p{Cc}/gu, "")
+    .trim()
+    .slice(0, limit);
+}
+
+// Like runJsonBestEffort, but a failure keeps what is needed to diagnose it: the failure
+// class, exit status or signal, spawn error code, and sanitized stderr.
+// Returns { value, failure }; failure is null when the command exited 0 with JSON output.
+function runJsonWithReceipt(command, args, options = {}) {
+  const result = runBestEffort(command, args, options);
+  const failure = (kind) => ({
+    kind,
+    exitStatus: Number.isInteger(result.status) ? result.status : null,
+    signal: result.signal ?? null,
+    errorCode: result.error?.code ? String(result.error.code) : null,
+    stderr: sanitizeCommandDiagnostic(result.stderr || result.error?.message),
+  });
+  if (result.error) {
+    return {
+      value: null,
+      failure: failure(result.error.code === "ETIMEDOUT" ? "timeout" : "spawn-error"),
+    };
+  }
+  if (result.signal) return { value: null, failure: failure("signal") };
+  if (result.status !== 0) return { value: null, failure: failure("exit") };
+  try {
+    return { value: JSON.parse(result.stdout || "null"), failure: null };
+  } catch {
+    return { value: null, failure: failure("invalid-json") };
+  }
+}
+
 function runBestEffort(command, args, options = {}) {
   return spawnSync(command, args, {
     cwd: options.cwd ?? root,
@@ -2623,7 +2663,7 @@ function macroscopeReReviewStatePath(repo, number) {
   return join(artifactRoot, "macroscope-rereview", `${repoSlug(repo)}-${number}.json`);
 }
 
-// { heads: { <sha>: { attempts, status, at } } }: one record per head, so a branch that
+// { heads: { <sha>: { attempts, status, at, failure? } } }: one record per head, so a branch that
 // moves away and back keeps its count. A record that exists but cannot be read counts
 // as used up, since guessing zero could repeat a request.
 function readMacroscopeReReviewState(
@@ -2656,8 +2696,59 @@ function validMacroscopeReReviewEntry(entry) {
     typeof entry === "object" &&
     Number.isSafeInteger(entry.attempts) &&
     entry.attempts >= 1 &&
-    MACROSCOPE_REREVIEW_ENTRY_STATUSES.has(entry.status)
+    MACROSCOPE_REREVIEW_ENTRY_STATUSES.has(entry.status) &&
+    (entry.failure === undefined || validCommandFailureReceipt(entry.failure))
   );
+}
+
+const COMMAND_FAILURE_KINDS = new Set([
+  "timeout",
+  "spawn-error",
+  "signal",
+  "exit",
+  "invalid-json",
+  "unconfirmed",
+]);
+
+function validCommandFailureReceipt(failure) {
+  return (
+    Boolean(failure) &&
+    typeof failure === "object" &&
+    !Array.isArray(failure) &&
+    COMMAND_FAILURE_KINDS.has(failure.kind) &&
+    (failure.exitStatus === null || Number.isInteger(failure.exitStatus)) &&
+    (failure.signal === null || typeof failure.signal === "string") &&
+    (failure.errorCode === null || typeof failure.errorCode === "string") &&
+    typeof failure.stderr === "string"
+  );
+}
+
+// Whatever a POST executor returned, reduced to a safe, bounded receipt.
+function commandFailureReceipt(failure) {
+  const kind = COMMAND_FAILURE_KINDS.has(failure?.kind) ? failure.kind : "unconfirmed";
+  return {
+    kind,
+    exitStatus: Number.isInteger(failure?.exitStatus) ? failure.exitStatus : null,
+    signal: typeof failure?.signal === "string" ? failure.signal.slice(0, 32) : null,
+    errorCode: typeof failure?.errorCode === "string" ? failure.errorCode.slice(0, 64) : null,
+    stderr: sanitizeCommandDiagnostic(failure?.stderr),
+  };
+}
+
+function commandReceiptSummary(failure) {
+  const detail =
+    failure.kind === "exit"
+      ? `gh exited ${failure.exitStatus}`
+      : failure.kind === "timeout"
+        ? "gh timed out"
+        : failure.kind === "signal"
+          ? `gh was stopped by ${failure.signal}`
+          : failure.kind === "spawn-error"
+            ? `gh could not be started (${failure.errorCode ?? "unknown error"})`
+            : failure.kind === "invalid-json"
+              ? "gh returned output that was not JSON"
+              : "the response carried no comment id";
+  return failure.stderr ? `${detail}: ${failure.stderr}` : detail;
 }
 
 // Returns false, writing nothing, when the existing record cannot be read.
@@ -2926,6 +3017,7 @@ function requestMacroscopeReReview(
   {
     laneWouldPass = () => false,
     execute = runJsonBestEffort,
+    post = runJsonWithReceipt,
     reinspect = inspectPr,
     payloadPath = commentPayloadPath,
     readState = readMacroscopeReReviewState,
@@ -3006,21 +3098,38 @@ function requestMacroscopeReReview(
     reserved = false;
   }
   if (!reserved) return failed("the attempt could not be recorded, so nothing was sent");
-  const response = execute(
-    "gh",
-    ["api", `repos/${repo}/issues/${number}/comments`, "--method", "POST", "--input", payload],
-    null,
-  );
-  const posted = Boolean(response?.id);
+  let sent;
+  try {
+    sent = post("gh", [
+      "api",
+      `repos/${repo}/issues/${number}/comments`,
+      "--method",
+      "POST",
+      "--input",
+      payload,
+    ]);
+  } catch (error) {
+    sent = { value: null, failure: { kind: "spawn-error", stderr: error?.message } };
+  }
+  const posted = !sent?.failure && Boolean(sent?.value?.id);
+  // A failed send keeps its receipt in the result and in the per-head record, so a used-up
+  // attempt can still be told apart: permissions, timeout, transport or an odd response.
+  const failure = posted ? null : commandFailureReceipt(sent?.failure);
   try {
     writeState(repo, number, headSha, {
       attempts: attempt,
       status: posted ? "posted" : "failed",
+      ...(failure ? { failure } : {}),
     });
   } catch {
     // The "attempted" record already holds the count.
   }
-  if (!posted) return failed("GitHub did not confirm the comment");
+  if (!posted) {
+    return {
+      ...failed(`GitHub did not confirm the comment (${commandReceiptSummary(failure)})`),
+      failure,
+    };
+  }
   return { status: "posted", posted: true, attempt, reason: freshDecision.reason, headSha };
 }
 
@@ -5927,6 +6036,8 @@ export {
   macroscopeReReviewRequested,
   macroscopeSkippedAsAlreadyReviewed,
   requestMacroscopeReReview,
+  runJsonWithReceipt,
+  sanitizeCommandDiagnostic,
   statusMakesProgress,
   maxRepositoryServiceAgeSeconds,
   mergeProgressionFlags,
