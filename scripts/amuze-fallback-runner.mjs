@@ -105,6 +105,46 @@ function runJsonBestEffort(command, args, fallback, options = {}) {
   }
 }
 
+// Credentials never belong in a saved receipt: tokens and bearer values are masked,
+// control characters dropped, and the text kept short.
+function sanitizeCommandDiagnostic(value, limit = 500) {
+  return String(value ?? "")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, "[redacted-token]")
+    .replace(/\bxox[abeprs]-[A-Za-z0-9-]{8,}/g, "[redacted-token]")
+    .replace(/\b(Bearer|token)\s+[A-Za-z0-9._~+/=-]{16,}/gi, "$1 [redacted-token]")
+    .replace(/\s+/g, " ")
+    .replace(/\p{Cc}/gu, "")
+    .trim()
+    .slice(0, limit);
+}
+
+// Like runJsonBestEffort, but a failure keeps what is needed to diagnose it: the failure
+// class, exit status or signal, spawn error code, and sanitized stderr.
+// Returns { value, failure }; failure is null when the command exited 0 with JSON output.
+function runJsonWithReceipt(command, args, options = {}) {
+  const result = runBestEffort(command, args, options);
+  const failure = (kind) => ({
+    kind,
+    exitStatus: Number.isInteger(result.status) ? result.status : null,
+    signal: result.signal ?? null,
+    errorCode: result.error?.code ? String(result.error.code) : null,
+    stderr: sanitizeCommandDiagnostic(result.stderr || result.error?.message),
+  });
+  if (result.error) {
+    return {
+      value: null,
+      failure: failure(result.error.code === "ETIMEDOUT" ? "timeout" : "spawn-error"),
+    };
+  }
+  if (result.signal) return { value: null, failure: failure("signal") };
+  if (result.status !== 0) return { value: null, failure: failure("exit") };
+  try {
+    return { value: JSON.parse(result.stdout || "null"), failure: null };
+  } catch {
+    return { value: null, failure: failure("invalid-json") };
+  }
+}
+
 function runBestEffort(command, args, options = {}) {
   return spawnSync(command, args, {
     cwd: options.cwd ?? root,
@@ -1897,23 +1937,46 @@ function touchedPaths(inspection) {
   ];
 }
 
-// Titles of Macroscope's check runs on the head, read only when its Correctness
-// check was skipped: the title is the only place that says why.
+// Titles of Macroscope's check runs on the head, read only when its Correctness or
+// Approvability check was skipped: the title is the only place that says why. Every run
+// of the head is read, and a title is kept for a check name only when every Macroscope
+// run of that name on the head was skipped with that same title. Runs that disagree (a
+// later spend-cap skip, a run still in progress, a run that passed) leave no title, so
+// the skip stays unexplained (incomplete) instead of borrowing another run's reason.
 function macroscopeCheckTitles(repo, headSha, checks, execute = runJsonBestEffort) {
-  if (!checks.some((check) => isMacroscopeCorrectnessCheck(check) && isSkippedCheck(check))) {
+  if (!checks.some((check) => isMacroscopeReviewCheck(check) && isSkippedCheck(check))) {
     return {};
   }
   const value = execute(
     "gh",
-    ["api", `repos/${repo}/commits/${headSha}/check-runs?per_page=100`],
+    [
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/${repo}/commits/${headSha}/check-runs?per_page=100&filter=all`,
+    ],
     null,
   );
-  const titles = {};
-  for (const run of Array.isArray(value?.check_runs) ? value.check_runs : []) {
+  const pages = Array.isArray(value) ? value : [value];
+  const runsByName = new Map();
+  for (const run of pages.flatMap((page) =>
+    Array.isArray(page?.check_runs) ? page.check_runs : [],
+  )) {
     if (!/^macroscope(app)?$/i.test(String(run?.app?.slug ?? "")) || run?.head_sha !== headSha) {
       continue;
     }
-    titles[run.name] = String(run?.output?.title ?? "");
+    const runs = runsByName.get(run.name) ?? [];
+    runs.push({
+      conclusion: String(run?.conclusion ?? ""),
+      title: String(run?.output?.title ?? ""),
+    });
+    runsByName.set(run.name, runs);
+  }
+  const titles = {};
+  for (const [name, runs] of runsByName) {
+    if (runs.every((run) => run.conclusion === "skipped" && run.title === runs[0].title)) {
+      titles[name] = runs[0].title;
+    }
   }
   return titles;
 }
@@ -2104,6 +2167,25 @@ function macroscopeReviewedNoCode(check, checkTitles = {}) {
     isSkippedCheck(check) &&
     /^No code objects were reviewed\.?$/i.test(String(checkTitles?.[check?.name] ?? "").trim())
   );
+}
+
+// Macroscope also skips its checks when a push brings nothing it has not already
+// reviewed, typically a Dependabot rebase after a sibling PR merged. Such a skip says
+// only that an earlier analysis carries over, so it counts as coverage solely beside
+// Macroscope's own approval of this exact head (see macroscopeApprovalBlocker).
+const MACROSCOPE_ALREADY_REVIEWED_TITLES = new Set([
+  "diff unchanged",
+  "no code changes (prior analysis still applies)",
+  "all code in this push has already been reviewed",
+]);
+
+function macroscopeSkippedAsAlreadyReviewed(check, checkTitles = {}) {
+  if (!isSkippedCheck(check)) return false;
+  const title = String(checkTitles?.[check?.name] ?? "")
+    .trim()
+    .replace(/\.$/, "")
+    .toLowerCase();
+  return MACROSCOPE_ALREADY_REVIEWED_TITLES.has(title);
 }
 
 const SEMVER_RANK = { patch: 1, minor: 2, major: 3 };
@@ -2521,16 +2603,23 @@ function macroscopeApprovalBlocker(
   if (declined) {
     return `Macroscope declined to approve this head (${declined.name}: ${declined.state})`;
   }
+  const latestReview = latestExactHeadMacroscopeReview(pr, reviews);
+  // An "already reviewed" skip is coverage only when Macroscope approved this exact
+  // head: the approval is its proof that the carried-over analysis covers it.
+  const approvedHead = latestReview?.state === "APPROVED";
+  const coveredBySkip = (check) =>
+    approvedHead && macroscopeSkippedAsAlreadyReviewed(check, checkTitles);
   const incompleteCoverage = [
-    ...correctnessChecks.filter((check) => !macroscopeReviewedNoCode(check, checkTitles)),
-    ...approvabilityChecks,
+    ...correctnessChecks.filter(
+      (check) => !macroscopeReviewedNoCode(check, checkTitles) && !coveredBySkip(check),
+    ),
+    ...approvabilityChecks.filter((check) => !coveredBySkip(check)),
   ].find((check) => !checkPassed(check));
   if (incompleteCoverage)
     return `Macroscope coverage incomplete (${incompleteCoverage.name}: ${incompleteCoverage.state})`;
 
   void conversationComments;
-  const latestReview = latestExactHeadMacroscopeReview(pr, reviews);
-  if (latestReview?.state === "APPROVED") return reviewDecisionBlocker(pr);
+  if (approvedHead) return reviewDecisionBlocker(pr);
   // An explicit refusal binds even where nothing else would (no Approvability check,
   // no review requirement on the branch).
   if (latestReview?.state === "CHANGES_REQUESTED") {
@@ -2553,6 +2642,495 @@ function macroscopeApprovalBlocker(
   }
   if (!latestReview) return "missing exact-head Macroscope approval";
   return `latest exact-head Macroscope review is ${latestReview.state}`;
+}
+
+// After a rebase of a PR Macroscope approved earlier, Macroscope may skip both checks
+// as "already reviewed" without approving the new head. Where GitHub dismissed the old
+// approval as stale, nothing moves again: the gate above needs an exact-head approval
+// and Macroscope will not give one unasked. Its documented trigger is a
+// "@macroscope-app review" comment. ClawSweeper asks only when Macroscope's approval is
+// the one thing still missing, at most twice per head (a second time only when the
+// first request is not visible), and never approves anything itself: the gate still
+// needs Macroscope's own exact-head approval.
+const MACROSCOPE_REREVIEW_MARKER = "clawsweeper-macroscope-rereview";
+const MACROSCOPE_REREVIEW_MAX_ATTEMPTS_PER_HEAD = 2;
+
+function macroscopeReReviewMarker(repo, number, headSha) {
+  return `<!-- ${MACROSCOPE_REREVIEW_MARKER} repo=${repo} item=${number} sha=${headSha} -->`;
+}
+
+function macroscopeReReviewStatePath(repo, number) {
+  return join(artifactRoot, "macroscope-rereview", `${repoSlug(repo)}-${number}.json`);
+}
+
+// { heads: { <sha>: { attempts, status, at, failure? } } }: one record per head, so a branch that
+// moves away and back keeps its count. A record that exists but cannot be read counts
+// as used up, since guessing zero could repeat a request.
+function readMacroscopeReReviewState(
+  repo,
+  number,
+  path = macroscopeReReviewStatePath(repo, number),
+) {
+  if (!existsSync(path)) return { heads: {} };
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8"));
+    if (
+      value?.heads &&
+      typeof value.heads === "object" &&
+      !Array.isArray(value.heads) &&
+      Object.values(value.heads).every(validMacroscopeReReviewEntry)
+    ) {
+      return value;
+    }
+  } catch {
+    // Fall through: unreadable.
+  }
+  return { unreadable: true, heads: {} };
+}
+
+const MACROSCOPE_REREVIEW_ENTRY_STATUSES = new Set(["attempted", "posted", "failed"]);
+
+function validMacroscopeReReviewEntry(entry) {
+  return (
+    Boolean(entry) &&
+    typeof entry === "object" &&
+    Number.isSafeInteger(entry.attempts) &&
+    entry.attempts >= 1 &&
+    MACROSCOPE_REREVIEW_ENTRY_STATUSES.has(entry.status) &&
+    (entry.failure === undefined || validCommandFailureReceipt(entry.failure))
+  );
+}
+
+const COMMAND_FAILURE_KINDS = new Set([
+  "timeout",
+  "spawn-error",
+  "signal",
+  "exit",
+  "invalid-json",
+  "unconfirmed",
+]);
+
+function validCommandFailureReceipt(failure) {
+  return (
+    Boolean(failure) &&
+    typeof failure === "object" &&
+    !Array.isArray(failure) &&
+    COMMAND_FAILURE_KINDS.has(failure.kind) &&
+    (failure.exitStatus === null || Number.isInteger(failure.exitStatus)) &&
+    (failure.signal === null || typeof failure.signal === "string") &&
+    (failure.errorCode === null || typeof failure.errorCode === "string") &&
+    typeof failure.stderr === "string"
+  );
+}
+
+// Whatever a POST executor returned, reduced to a safe, bounded receipt.
+function commandFailureReceipt(failure) {
+  const kind = COMMAND_FAILURE_KINDS.has(failure?.kind) ? failure.kind : "unconfirmed";
+  return {
+    kind,
+    exitStatus: Number.isInteger(failure?.exitStatus) ? failure.exitStatus : null,
+    signal: typeof failure?.signal === "string" ? failure.signal.slice(0, 32) : null,
+    errorCode: typeof failure?.errorCode === "string" ? failure.errorCode.slice(0, 64) : null,
+    stderr: sanitizeCommandDiagnostic(failure?.stderr),
+  };
+}
+
+function commandReceiptSummary(failure) {
+  const detail =
+    failure.kind === "exit"
+      ? `gh exited ${failure.exitStatus}`
+      : failure.kind === "timeout"
+        ? "gh timed out"
+        : failure.kind === "signal"
+          ? `gh was stopped by ${failure.signal}`
+          : failure.kind === "spawn-error"
+            ? `gh could not be started (${failure.errorCode ?? "unknown error"})`
+            : failure.kind === "invalid-json"
+              ? "gh returned output that was not JSON"
+              : "the response carried no comment id";
+  return failure.stderr ? `${detail}: ${failure.stderr}` : detail;
+}
+
+// Returns false, writing nothing, when the existing record cannot be read.
+function writeMacroscopeReReviewHead(
+  repo,
+  number,
+  headSha,
+  record,
+  path = macroscopeReReviewStatePath(repo, number),
+) {
+  const current = readMacroscopeReReviewState(repo, number, path);
+  if (current.unreadable) return false;
+  atomicWriteJson(path, {
+    heads: { ...current.heads, [headSha]: { ...record, at: new Date().toISOString() } },
+  });
+  return true;
+}
+
+// The runner's own request for this exact repository, pull request and head.
+function macroscopeReReviewRequested(conversationComments, repo, number, headSha) {
+  const marker = macroscopeReReviewMarker(repo, number, headSha);
+  return (conversationComments ?? []).some(
+    (comment) =>
+      typeof comment?.body === "string" &&
+      comment.body.includes(marker) &&
+      trustedReviewComment(comment),
+  );
+}
+
+// "active": Macroscope's approval of an older commit still stands. "dismissed": GitHub
+// dismissed it, and the dismissal event proves it was an approval. "unproven": only
+// dismissed reviews exist and their original state has not been read. null: Macroscope
+// never approved an older commit.
+function macroscopeEarlierApproval(pr, reviews, dismissedApprovalIds = null) {
+  const older = (reviews ?? []).filter(
+    (review) =>
+      isMacroscopeBotLogin(review.user?.login) &&
+      review.commit_id &&
+      review.commit_id !== pr.headRefOid,
+  );
+  if (older.some((review) => review.state === "APPROVED")) return "active";
+  const dismissed = older.filter((review) => review.state === "DISMISSED");
+  if (!dismissed.length) return null;
+  if (dismissedApprovalIds === null) return "unproven";
+  return dismissed.some((review) => dismissedApprovalIds.has(String(review.id)))
+    ? "dismissed"
+    : null;
+}
+
+// A dismissed review shows only as DISMISSED; the dismissal event keeps what it was.
+// Unreadable events prove nothing, so they return an empty set.
+function macroscopeDismissedApprovalIds(repo, number, execute = runJsonBestEffort) {
+  const pages = execute(
+    "gh",
+    ["api", "--paginate", "--slurp", `repos/${repo}/issues/${number}/events?per_page=100`],
+    null,
+  );
+  const ids = new Set();
+  if (!Array.isArray(pages) || !pages.every(Array.isArray)) return ids;
+  for (const event of pages.flat()) {
+    const review = event?.dismissed_review;
+    if (
+      event?.event === "review_dismissed" &&
+      String(review?.state ?? "").toLowerCase() === "approved" &&
+      review?.review_id != null
+    ) {
+      ids.add(String(review.review_id));
+    }
+  }
+  return ids;
+}
+
+// Whether a re-review request is due: { reason, proofNeeded } or null. It is due only
+// when Macroscope's exact-head approval is all that stands between this head and the
+// review-free gate, so red checks, pause labels, open threads and adverse agent
+// verdicts keep their own lanes.
+function macroscopeReReviewDecision(
+  inspection,
+  { repo, number, state = {}, dismissedApprovalIds = null } = {},
+) {
+  if (process.env.CLAWSWEEPER_MACROSCOPE_REREVIEW === "0") return null;
+  const { pr, checks = [], reviews, conversationComments, reviewThreads } = inspection ?? {};
+  const checkTitles = inspection?.macroscopeCheckTitles ?? {};
+  if (!pr?.headRefOid || pr.isDraft || pr.closed === true) return null;
+  if (pr.state && pr.state !== "OPEN") return null;
+  const labels = (pr.labels ?? []).map((label) => label?.name).filter(Boolean);
+  if (labels.some((label) => RISK_LABEL_PATTERN.test(label))) return null;
+  if (pr.reviewDecision === "CHANGES_REQUESTED") return null;
+  if (inspection.requiredChecksUnavailable === true) return null;
+  if (!allRequiredSignalsGreen(checks, inspection.requiredChecks ?? null)) return null;
+  if (actionableReviewThreads(reviewThreads ?? []).length) return null;
+  const verdict = latestExactHeadAgentVerdict(pr, conversationComments);
+  if (verdict && (verdict.escalation || verdict.verdict !== "pass")) return null;
+  const reviewChecks = checks.filter(isMacroscopeReviewCheck);
+  if (!reviewChecks.length) return null;
+  // Every review check either passed or was skipped as already reviewed (or, for
+  // Correctness, as having no code). Pending, failed, declined or otherwise skipped
+  // checks mean a fresh approval would not be enough, or Macroscope is still working.
+  const settled = reviewChecks.every(
+    (check) =>
+      checkPassed(check) ||
+      macroscopeSkippedAsAlreadyReviewed(check, checkTitles) ||
+      (isMacroscopeCorrectnessCheck(check) && macroscopeReviewedNoCode(check, checkTitles)),
+  );
+  if (!settled) return null;
+  const skipped = reviewChecks.filter((check) =>
+    macroscopeSkippedAsAlreadyReviewed(check, checkTitles),
+  );
+  if (!skipped.length) return null;
+  // Any Macroscope review of this exact head (approval, refusal, or a dismissal someone
+  // made by hand) is its answer for this head.
+  if (latestExactHeadMacroscopeReview(pr, reviews)) return null;
+  if (macroscopeReReviewRequested(conversationComments, repo, number, pr.headRefOid)) {
+    return null;
+  }
+  if (state?.unreadable) return null;
+  const record = state?.heads?.[pr.headRefOid];
+  if (
+    record &&
+    (record.status === "posted" ||
+      Number(record.attempts ?? 0) >= MACROSCOPE_REREVIEW_MAX_ATTEMPTS_PER_HEAD)
+  ) {
+    return null;
+  }
+  const earlier = macroscopeEarlierApproval(pr, reviews, dismissedApprovalIds);
+  if (!earlier) return null;
+  return {
+    proofNeeded: earlier === "unproven",
+    reason: `Macroscope skipped exact head ${pr.headRefOid} as already reviewed (${skipped
+      .map((check) => `${check.name}: ${checkTitles[check.name]}`)
+      .join("; ")}) after approving an earlier commit, and has not approved this head`,
+  };
+}
+
+// The inspection as it would look once Macroscope approved this exact head: the
+// approval is added, and a review requirement or a merge block that only the missing
+// approval explains is lifted. Nothing else changes.
+function withMacroscopeApprovalOfHead(inspection) {
+  const { pr } = inspection;
+  const reviewRequired = pr.reviewDecision === "REVIEW_REQUIRED";
+  return {
+    ...inspection,
+    pr: {
+      ...pr,
+      reviewDecision: reviewRequired ? "APPROVED" : pr.reviewDecision,
+      mergeStateStatus:
+        reviewRequired && pr.mergeStateStatus === "BLOCKED" ? "CLEAN" : pr.mergeStateStatus,
+    },
+    reviews: [
+      ...(inspection.reviews ?? []),
+      { user: { login: "macroscopeapp[bot]" }, state: "APPROVED", commit_id: pr.headRefOid },
+    ],
+  };
+}
+
+// Would the lane reviewItem sends this pull request to merge it, given the inspection?
+// Mirrors reviewItem's dispatch: the verified lane first (reviewItem goes on to the other
+// lanes only when that lane wants a review or a repair, or already merged this head),
+// then the Dependabot lane, then the low-risk lane. Each lane's "already merged this
+// head" skip and merge-attempt budget count. Any other pull request has no lane that
+// merges without a person.
+function mergeLaneWouldPass({
+  repo,
+  number,
+  inspection,
+  repairState = {},
+  verifiedLane = null,
+  automergeDependabot = false,
+  automergeMacroscopeLowRisk = false,
+  mergeState = {},
+}) {
+  const { pr } = inspection;
+  const mergedHere = (strategy) =>
+    mergeState.headSha === pr.headRefOid &&
+    mergeState.strategy === strategy &&
+    mergeState.status === "merged";
+  const attemptAllowed = (strategy) =>
+    nextMergeAttempt(mergeState, pr.headRefOid, strategy).allowed;
+  if (verifiedLane) {
+    const strategy = verifiedMergeStrategy(verifiedLane);
+    const status = agentRepairReadiness(repo, number, inspection, repairState, verifiedLane).status;
+    if (status === "ready" && !mergedHere(strategy)) return attemptAllowed(strategy);
+    if (!["ready", "review", "repair"].includes(status)) return false;
+  }
+  if (automergeDependabot && isDependabotLikePr(pr)) {
+    return (
+      !mergedHere(DEPENDABOT_MERGE_STRATEGY) &&
+      !autoMergeDependabotBlockerFromInspection(inspection) &&
+      attemptAllowed(DEPENDABOT_MERGE_STRATEGY)
+    );
+  }
+  if (automergeMacroscopeLowRisk && isLowRiskMacroscopeCandidate(pr)) {
+    return (
+      !mergedHere(MACROSCOPE_LOW_RISK_MERGE_STRATEGY) &&
+      !autoMergeMacroscopeLowRiskBlockerFromInspection(inspection) &&
+      attemptAllowed(MACROSCOPE_LOW_RISK_MERGE_STRATEGY)
+    );
+  }
+  return false;
+}
+
+// GitHub still requires a review. Macroscope's approval meets that only where every review
+// rule on the base branch (branch protection and branch rules) asks for at most one
+// approval, no code owner, and (if asked) resolved threads. Both sources must be
+// readable; anything else means no request.
+function macroscopeApprovalMeetsReviewRule(repo, inspection, execute = runJsonBestEffort) {
+  const base = String(inspection?.pr?.baseRefName ?? "");
+  if (!base) return false;
+  const branch = encodeURIComponent(base);
+  const classic = execute(
+    "gh",
+    ["api", `repos/${repo}/branches/${branch}/protection/required_pull_request_reviews`],
+    null,
+  );
+  if (
+    !classic ||
+    typeof classic !== "object" ||
+    !Number.isSafeInteger(classic.required_approving_review_count)
+  ) {
+    return false;
+  }
+  const pages = execute(
+    "gh",
+    ["api", "--paginate", "--slurp", `repos/${repo}/rules/branches/${branch}?per_page=100`],
+    null,
+  );
+  if (!Array.isArray(pages) || !pages.every(Array.isArray)) return false;
+  const requirements = [
+    {
+      count: classic.required_approving_review_count,
+      codeOwners: classic.require_code_owner_reviews === true,
+      threads: false,
+    },
+    ...pages
+      .flat()
+      .filter((rule) => rule?.type === "pull_request")
+      .map((rule) => ({
+        count: rule.parameters?.required_approving_review_count ?? 0,
+        codeOwners: rule.parameters?.require_code_owner_review === true,
+        threads: rule.parameters?.required_review_thread_resolution === true,
+      })),
+  ];
+  const unresolved = (inspection.reviewThreads ?? []).some((thread) => !thread?.isResolved);
+  return requirements.every(
+    (rule) =>
+      Number.isSafeInteger(rule.count) &&
+      rule.count <= 1 &&
+      !rule.codeOwners &&
+      !(rule.threads && unresolved),
+  );
+}
+
+function macroscopeReReviewBody(repo, number, headSha) {
+  // The mention stays alone on the first line, exactly as Macroscope documents it.
+  return ["@macroscope-app review", "", macroscopeReReviewMarker(repo, number, headSha)].join("\n");
+}
+
+// Returns null when no request is due; otherwise { status, posted, ... } where status is
+// "posted", "failed" (a send was attempted, or could not be prepared or checked; it uses
+// an action slot and counts as a failed action) or "superseded" (the pull request closed,
+// moved to another head or changed so the request is no longer due; nothing was sent).
+// laneWouldPass(candidate) must say whether the pull request's own merge lane would
+// merge the candidate inspection; without it nothing is ever sent.
+function requestMacroscopeReReview(
+  { repo, number, inspection },
+  {
+    laneWouldPass = () => false,
+    execute = runJsonBestEffort,
+    post = runJsonWithReceipt,
+    reinspect = inspectPr,
+    payloadPath = commentPayloadPath,
+    readState = readMacroscopeReReviewState,
+    writeState = writeMacroscopeReReviewHead,
+    dismissedApprovalIds = macroscopeDismissedApprovalIds,
+    reviewRuleMet = macroscopeApprovalMeetsReviewRule,
+  } = {},
+) {
+  const state = readState(repo, number);
+  // Local checks first; each GitHub read below happens only while a request is still due.
+  const due = (candidate, dismissed) => {
+    const decision = macroscopeReReviewDecision(candidate, {
+      repo,
+      number,
+      state,
+      dismissedApprovalIds: dismissed,
+    });
+    if (!decision) return null;
+    let passes = false;
+    try {
+      passes = laneWouldPass(withMacroscopeApprovalOfHead(candidate)) === true;
+    } catch {
+      passes = false;
+    }
+    return passes ? decision : null;
+  };
+  let dismissed = null;
+  let decision = due(inspection, dismissed);
+  if (decision?.proofNeeded) {
+    dismissed = dismissedApprovalIds(repo, number, execute);
+    decision = due(inspection, dismissed);
+  }
+  if (!decision || decision.proofNeeded) return null;
+  // The lane check above assumed Macroscope's approval would meet GitHub's review rule.
+  const ruleMet = new Map();
+  const reviewRuleHolds = (candidate) => {
+    if (candidate.pr.reviewDecision !== "REVIEW_REQUIRED") return true;
+    const base = String(candidate.pr.baseRefName ?? "");
+    if (!ruleMet.has(base)) ruleMet.set(base, reviewRuleMet(repo, candidate, execute) === true);
+    return ruleMet.get(base);
+  };
+  if (!reviewRuleHolds(inspection)) return null;
+  const headSha = inspection.pr.headRefOid;
+  const attempt = Number(state?.heads?.[headSha]?.attempts ?? 0) + 1;
+  const failed = (reason) => ({ status: "failed", posted: false, attempt, reason, headSha });
+  const superseded = (reason) => ({ status: "superseded", posted: false, reason, headSha });
+  // Prepare everything local before reserving the attempt, so a local fault cannot use
+  // up the per-head budget without a send.
+  const body = macroscopeReReviewBody(repo, number, headSha);
+  let payload;
+  try {
+    payload = payloadPath(repo, `${number}-macroscope-rereview`, body);
+  } catch (error) {
+    return failed(`request payload could not be written: ${error.message}`);
+  }
+  // Read the pull request again right before posting, as the verified lane does at its
+  // merge: a label, a review or a new head since the inspection may make the request moot.
+  let fresh;
+  try {
+    fresh = reinspect(repo, number);
+  } catch (error) {
+    return failed(`the pull request could not be read again: ${error.message}`);
+  }
+  if (!fresh?.pr) return failed("the pull request could not be read again");
+  if (fresh.pr.state !== "OPEN" || fresh.pr.closed === true) {
+    return superseded("the pull request closed");
+  }
+  if (fresh.pr.headRefOid !== headSha) return superseded("the pull request moved to another head");
+  const freshDecision = due(fresh, dismissed);
+  if (!freshDecision || freshDecision.proofNeeded || !reviewRuleHolds(fresh)) {
+    return superseded("the pull request changed and the request is no longer due");
+  }
+  // Recorded before the POST, so a crash or a lost response cannot reset the budget.
+  let reserved = false;
+  try {
+    reserved = writeState(repo, number, headSha, { attempts: attempt, status: "attempted" });
+  } catch {
+    reserved = false;
+  }
+  if (!reserved) return failed("the attempt could not be recorded, so nothing was sent");
+  let sent;
+  try {
+    sent = post("gh", [
+      "api",
+      `repos/${repo}/issues/${number}/comments`,
+      "--method",
+      "POST",
+      "--input",
+      payload,
+    ]);
+  } catch (error) {
+    sent = { value: null, failure: { kind: "spawn-error", stderr: error?.message } };
+  }
+  const posted = !sent?.failure && Boolean(sent?.value?.id);
+  // A failed send keeps its receipt in the result and in the per-head record, so a used-up
+  // attempt can still be told apart: permissions, timeout, transport or an odd response.
+  const failure = posted ? null : commandFailureReceipt(sent?.failure);
+  try {
+    writeState(repo, number, headSha, {
+      attempts: attempt,
+      status: posted ? "posted" : "failed",
+      ...(failure ? { failure } : {}),
+    });
+  } catch {
+    // The "attempted" record already holds the count.
+  }
+  if (!posted) {
+    return {
+      ...failed(`GitHub did not confirm the comment (${commandReceiptSummary(failure)})`),
+      failure,
+    };
+  }
+  return { status: "posted", posted: true, attempt, reason: freshDecision.reason, headSha };
 }
 
 function macroscopeApprovabilityDisabled(repo) {
@@ -2767,10 +3345,16 @@ function autoMergeMacroscopeLowRiskBlockerFromInspection(inspection) {
 // The review-free lanes cache a blocker until these inputs change. Beyond the review
 // fingerprint, they also read GitHub's merge state and evidence fetched separately.
 // (A separate hash keeps mergeSignalFingerprint, and with it review quiescence, as is.)
+// Bumped when the lanes' rules change, so a blocker stored under older rules is judged
+// again once. The strategy names stay, which keeps each head's merge-attempt count.
+// 2: an "already reviewed" Macroscope skip counts beside an exact-head approval.
+const REVIEW_FREE_LANE_RULES = 2;
+
 function reviewFreeLaneFingerprint(inspection) {
   return createHash("sha256")
     .update(
       JSON.stringify({
+        rules: REVIEW_FREE_LANE_RULES,
         signals: mergeSignalFingerprint(inspection),
         title: inspection.pr?.title ?? null,
         updateClass: isDependabotPullRequest(inspection.pr)
@@ -2806,12 +3390,19 @@ function prPriority(pr) {
   return score - updatedAtMs / 1_000_000_000;
 }
 
+const DEPENDABOT_MERGE_STRATEGY = "dependabot-squash-v2";
+const MACROSCOPE_LOW_RISK_MERGE_STRATEGY = "macroscope-low-risk-squash-v2";
+
+function verifiedMergeStrategy(lane) {
+  return lane === "routine" ? "agent-routine-squash-v1" : "agent-repair-squash-v1";
+}
+
 function autoMergeDependabotPr({ repo, number, inspection }) {
   const { pr, checks, reviewThreads } = inspection;
   const state = readMergeState(repo, number);
   // v2: the 2026-11-28 rules. A new strategy name re-evaluates PRs blocked under the
   // old rules instead of replaying their stored, now stale, blocker.
-  const strategy = "dependabot-squash-v2";
+  const strategy = DEPENDABOT_MERGE_STRATEGY;
   const fingerprint = reviewFreeLaneFingerprint(inspection);
   const unchanged = activeUnchangedMergeState(
     state,
@@ -2915,7 +3506,7 @@ function autoMergeMacroscopeLowRiskPr({ repo, number, inspection }) {
   const { pr, checks, reviewThreads } = inspection;
   const state = readMergeState(repo, number);
   // v2: re-evaluate PRs blocked under the pre-2026-11-28 rules (see autoMergeDependabotPr).
-  const strategy = "macroscope-low-risk-squash-v2";
+  const strategy = MACROSCOPE_LOW_RISK_MERGE_STRATEGY;
   const fingerprint = reviewFreeLaneFingerprint(inspection);
   const unchanged = activeUnchangedMergeState(
     state,
@@ -3520,7 +4111,7 @@ function autoMergeVerifiedPr({ repo, number, inspection, lane = "repair" }) {
   }
 
   const state = readMergeState(repo, number);
-  const strategy = lane === "routine" ? "agent-routine-squash-v1" : "agent-repair-squash-v1";
+  const strategy = verifiedMergeStrategy(lane);
   if (state.headSha === pr.headRefOid && state.strategy === strategy && state.status === "merged") {
     return { action: "skipped", reason: "repair already merged", continueToReview: false };
   }
@@ -4386,6 +4977,31 @@ function reviewItem({
     : reviewedStateTracksHead(verifiedState, inspection.pr.headRefOid)
       ? "routine"
       : null;
+  // When Macroscope skipped this head and its exact-head approval is the only thing this
+  // pull request's lane is missing, ask for it and leave the pull request until the next run.
+  const reReview = requestMacroscopeReReview(
+    { repo, number, inspection },
+    {
+      laneWouldPass: (candidate) =>
+        mergeLaneWouldPass({
+          repo,
+          number,
+          inspection: candidate,
+          repairState: readRepairState(repo, number),
+          verifiedLane,
+          automergeDependabot,
+          automergeMacroscopeLowRisk,
+          mergeState: readMergeState(repo, number),
+        }),
+    },
+  );
+  if (reReview) {
+    return {
+      mode: "macroscope-rereview",
+      reReview,
+      status: MACROSCOPE_REREVIEW_STATUS[reReview.status],
+    };
+  }
   if (verifiedLane) {
     const repairMerge = autoMergeVerifiedPr({ repo, number, inspection, lane: verifiedLane });
     if (["exhausted", "paused"].includes(repairMerge.action)) {
@@ -4792,11 +5408,19 @@ function statusMakesProgress(status) {
     "repair_merged",
     "routine_merged",
     "repair_pushed",
+    "macroscope_rereview_requested",
   ].includes(status);
 }
 
+const MACROSCOPE_REREVIEW_STATUS = {
+  posted: "macroscope_rereview_requested",
+  failed: "macroscope_rereview_failed",
+  superseded: "macroscope_rereview_superseded",
+};
+
 function statusConsumesAction(status) {
   return ![
+    "macroscope_rereview_superseded",
     "agent_review_unchanged",
     "agent_review_retry_exhausted",
     "merge_retry_exhausted",
@@ -5252,7 +5876,11 @@ function main() {
           actionItems += 1;
           reviewAttempts += 1;
         }
-        if (["agent_review_failed", "agent_review_incomplete"].includes(status)) {
+        if (
+          ["agent_review_failed", "agent_review_incomplete", "macroscope_rereview_failed"].includes(
+            status,
+          )
+        ) {
           reviewFailures += 1;
         }
         if (status === "agent_review_retry_exhausted") reviewRecoveryPending += 1;
@@ -5396,6 +6024,21 @@ export {
   listRepos,
   loopStateRequiresTurn,
   macroscopeApprovalBlocker,
+  macroscopeReReviewBody,
+  macroscopeDismissedApprovalIds,
+  macroscopeEarlierApproval,
+  macroscopeReReviewDecision,
+  macroscopeApprovalMeetsReviewRule,
+  mergeLaneWouldPass,
+  readMacroscopeReReviewState,
+  withMacroscopeApprovalOfHead,
+  writeMacroscopeReReviewHead,
+  macroscopeReReviewRequested,
+  macroscopeSkippedAsAlreadyReviewed,
+  requestMacroscopeReReview,
+  runJsonWithReceipt,
+  sanitizeCommandDiagnostic,
+  statusMakesProgress,
   maxRepositoryServiceAgeSeconds,
   mergeProgressionFlags,
   mergeReceiptRecord,
