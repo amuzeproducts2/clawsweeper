@@ -2376,6 +2376,7 @@ function latestExactHeadAgentVerdict(pr, comments = []) {
             ].some((entry) => entry[1] === pr.headRefOid)
               ? "permission"
               : null),
+          body,
           author: login,
           commentId: comment?.id ?? null,
           url: comment?.html_url ?? comment?.url ?? null,
@@ -2386,8 +2387,39 @@ function latestExactHeadAgentVerdict(pr, comments = []) {
     }
   }
   if (!verdict) return null;
-  const { timestamp: _timestamp, commentIndex: _commentIndex, ...result } = verdict;
-  return result;
+  const { timestamp: _timestamp, commentIndex: _commentIndex, body: verdictBody, ...result } = verdict;
+  return advisoryVerdict(result, verdictBody);
+}
+
+// Severities (0 = P0 … 3 = P3) of the code findings in a ClawSweeper review comment.
+// Findings carry a file location (`- [P2] title — \`path:line\``); "risk" and
+// "next step" bullets do not, so they are not counted. null when none are listed.
+function reviewFindingSeverities(body) {
+  const text = String(body ?? "");
+  const start = text.indexOf("Full review comments:");
+  const end = start >= 0 ? text.indexOf("Overall correctness:", start) : -1;
+  const section = start < 0 ? text : end < 0 ? text.slice(start) : text.slice(start, end);
+  const severities = [...section.matchAll(/^- \[P([0-3])\] .+ — `[^`]+`/gm)].map((m) => Number(m[1]));
+  return severities.length ? severities : null;
+}
+
+// Jay's rule (2026-12-02): only something potentially catastrophic comes back to a
+// person. A security-cleared, complete exact-head review whose only code findings are
+// minor (P2/P3) counts as a pass with advice: it no longer parks the PR or loops through
+// repair. A "business" escalation on such a review is dropped the same way. Security
+// escalations, P0/P1 findings, risk labels, hard-stop paths, red checks and missing
+// Macroscope approval still stop as before.
+function advisoryVerdict(verdict, body) {
+  if (!verdict.securityCleared || !verdict.patchComplete) return verdict;
+  if (verdict.escalation && verdict.escalation !== "business") return verdict;
+  if (verdict.verdict === "pass" && !verdict.escalation) return verdict;
+  const severities = reviewFindingSeverities(body);
+  // No listed findings: a bare business escalation is advice; a bare "needs changes" is not.
+  const minorOnly = severities
+    ? severities.every((level) => level >= 2)
+    : !["needs-changes", "needs-repair"].includes(verdict.verdict);
+  if (!minorOnly) return verdict;
+  return { ...verdict, verdict: "pass", escalation: null, advisory: true, reviewedVerdict: verdict.verdict, reviewedEscalation: verdict.escalation ?? null };
 }
 
 function hasExactHeadAgentPass(pr, comments = []) {
@@ -3151,7 +3183,10 @@ function reviewDecisionBlocker(pr) {
 }
 
 const RISK_LABEL_PATTERN =
-  /security|secret|major|breaking|migration|schema|human-review|do.not.merge|blocked|^merge-risk:/i;
+  /security|secret|major|breaking|migration|schema|human-review|do.not.merge|blocked|^merge-risk:.*(auth|session-state|availability)/i;
+// merge-risk labels for compatibility, message-delivery, automation and "other" no longer
+// stop a PR (Jay, 2026-12-02: only potentially catastrophic changes come back to a person);
+// security, auth, session-state and availability risks still do.
 
 // Gates shared by both review-free lanes. A ClawSweeper review of this exact head that
 // did not pass, or that escalated, always wins over Macroscope's approval: changes go
@@ -6018,6 +6053,9 @@ export {
   exactFetchedPullRequestHead,
   inspectPr,
   hasExactHeadAgentPass,
+  reviewFindingSeverities,
+  advisoryVerdict,
+  RISK_LABEL_PATTERN,
   isLowRiskMacroscopeCandidate,
   latestExactHeadAgentVerdict,
   latestReviewNotes,
