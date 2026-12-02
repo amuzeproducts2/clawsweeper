@@ -6452,7 +6452,11 @@ test("second-round review fixes: 0.x evidence, log-fetch budget, diagnostics, ti
   );
 });
 
-function agentReview(verdict: string, findings: string[], extra = "security=cleared patch=complete-v1 ") {
+function agentReview(
+  verdict: string,
+  findings: string[],
+  extra = "security=cleared patch=complete-v1 ",
+) {
   return {
     id: 43,
     user: { login: "jaywillingham" },
@@ -6476,23 +6480,43 @@ test("only catastrophic findings stop: minor-only review findings count as a pas
   assert.equal(minor?.verdict, "pass");
   assert.equal(minor?.advisory, true);
   assert.equal(minor?.reviewedVerdict, "needs-changes");
-  assert.equal(latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", ["P2", "P1"])])?.verdict, "needs-changes");
-  assert.equal(latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", [])])?.verdict, "needs-changes", "no findings listed: not guessed");
   assert.equal(
-    latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", ["P2"], "patch=complete-v1 ")])?.verdict,
+    latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", ["P2", "P1"])])?.verdict,
+    "needs-changes",
+  );
+  assert.equal(
+    latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", [])])?.verdict,
+    "needs-changes",
+    "no findings listed: not guessed",
+  );
+  assert.equal(
+    latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", ["P2"], "patch=complete-v1 ")])
+      ?.verdict,
     "needs-changes",
     "a review that did not clear security is not softened",
   );
-  const business = latestExactHeadAgentVerdict(pr, [agentReview("needs-human", [], "security=cleared patch=complete-v1 escalation=business ")]);
+  const business = latestExactHeadAgentVerdict(pr, [
+    agentReview("needs-human", [], "security=cleared patch=complete-v1 escalation=business "),
+  ]);
   assert.equal(business?.verdict, "pass");
   assert.equal(business?.escalation, null);
-  const permission = latestExactHeadAgentVerdict(pr, [agentReview("needs-human", [], "security=cleared patch=complete-v1 escalation=permission ")]);
+  const permission = latestExactHeadAgentVerdict(pr, [
+    agentReview("needs-human", [], "security=cleared patch=complete-v1 escalation=permission "),
+  ]);
   assert.equal(permission?.escalation, "permission", "permission escalations still stop");
 });
 
 test("review finding severities count only located code findings", () => {
-  assert.deepEqual(reviewFindingSeverities("- [P2] x — `a:1`\n- [P1] risk without a location"), [2]);
-  assert.deepEqual(reviewFindingSeverities("Full review comments:\n\n- [P0] x — `a:1`\nOverall correctness: no\n- [P3] y — `b:2`"), [0]);
+  assert.deepEqual(
+    reviewFindingSeverities("- [P2] x — `a:1`\n- [P1] risk without a location"),
+    [2],
+  );
+  assert.deepEqual(
+    reviewFindingSeverities(
+      "Full review comments:\n\n- [P0] x — `a:1`\nOverall correctness: no\n- [P3] y — `b:2`",
+    ),
+    [0],
+  );
 });
 
 test("only catastrophic merge-risk labels stop a PR", () => {

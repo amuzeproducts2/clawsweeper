@@ -2387,7 +2387,12 @@ function latestExactHeadAgentVerdict(pr, comments = []) {
     }
   }
   if (!verdict) return null;
-  const { timestamp: _timestamp, commentIndex: _commentIndex, body: verdictBody, ...result } = verdict;
+  const {
+    timestamp: _timestamp,
+    commentIndex: _commentIndex,
+    body: verdictBody,
+    ...result
+  } = verdict;
   return advisoryVerdict(result, verdictBody);
 }
 
@@ -2399,7 +2404,9 @@ function reviewFindingSeverities(body) {
   const start = text.indexOf("Full review comments:");
   const end = start >= 0 ? text.indexOf("Overall correctness:", start) : -1;
   const section = start < 0 ? text : end < 0 ? text.slice(start) : text.slice(start, end);
-  const severities = [...section.matchAll(/^- \[P([0-3])\] .+ — `[^`]+`/gm)].map((m) => Number(m[1]));
+  const severities = [...section.matchAll(/^- \[P([0-3])\] .+ — `[^`]+`/gm)].map((m) =>
+    Number(m[1]),
+  );
   return severities.length ? severities : null;
 }
 
@@ -2419,7 +2426,14 @@ function advisoryVerdict(verdict, body) {
     ? severities.every((level) => level >= 2)
     : !["needs-changes", "needs-repair"].includes(verdict.verdict);
   if (!minorOnly) return verdict;
-  return { ...verdict, verdict: "pass", escalation: null, advisory: true, reviewedVerdict: verdict.verdict, reviewedEscalation: verdict.escalation ?? null };
+  return {
+    ...verdict,
+    verdict: "pass",
+    escalation: null,
+    advisory: true,
+    reviewedVerdict: verdict.verdict,
+    reviewedEscalation: verdict.escalation ?? null,
+  };
 }
 
 function hasExactHeadAgentPass(pr, comments = []) {
