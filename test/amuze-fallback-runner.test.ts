@@ -45,6 +45,8 @@ import {
   inspectPr,
   isLowRiskMacroscopeCandidate,
   latestExactHeadAgentVerdict,
+  reviewFindingSeverities,
+  RISK_LABEL_PATTERN,
   latestReviewNotes,
   listRepos,
   loopStateRequiresTurn,
@@ -3863,12 +3865,12 @@ test("large reviewed PRs do not inherit repair worker limits, but retain merge g
     ).status;
   assert.equal(ready(), "ready");
   assert.equal(ready({ conversationComments: [agentPass()] }), "review");
-  for (const name of [
-    "merge-risk: 🚨 compatibility",
-    "merge-risk: 🚨 availability",
-    "merge-risk: 🚨 automation",
-  ]) {
+  // Only potentially catastrophic risk labels stop (Jay, 2026-12-02).
+  for (const name of ["merge-risk: 🚨 availability", "merge-risk: 🚨 security-boundary"]) {
     assert.equal(ready({ pr: { ...inspection.pr, labels: [{ name }] } }), "human");
+  }
+  for (const name of ["merge-risk: 🚨 compatibility", "merge-risk: 🚨 automation"]) {
+    assert.equal(ready({ pr: { ...inspection.pr, labels: [{ name }] } }), "ready");
   }
   assert.equal(ready({ checks: [] }), "waiting");
   assert.equal(ready({ conversationComments: [] }), "review");
@@ -6448,4 +6450,78 @@ test("second-round review fixes: 0.x evidence, log-fetch budget, diagnostics, ti
       pr: { ...inspection.pr, title: "chore(deps): bump example from 2.0.0 to 3.0.0" },
     }),
   );
+});
+
+function agentReview(
+  verdict: string,
+  findings: string[],
+  extra = "security=cleared patch=complete-v1 ",
+) {
+  return {
+    id: 43,
+    user: { login: "jaywillingham" },
+    body: [
+      "Codex review.",
+      "Full review comments:",
+      "",
+      ...findings.map((f) => `- [${f}] A finding — \`src/a.ts:1\``),
+      "",
+      "Overall correctness: patch is incorrect",
+      "- [P1] The final head lacks verified full-suite results.",
+      "<!-- clawsweeper-review item=7 -->",
+      `<!-- clawsweeper-verdict:${verdict} ${extra}item=7 sha=${headSha} confidence=high evidence=verified-v4 -->`,
+    ].join("\n"),
+  };
+}
+
+test("only catastrophic findings stop: minor-only review findings count as a pass with advice", () => {
+  const pr = { headRefOid: headSha };
+  const minor = latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", ["P2", "P3"])]);
+  assert.equal(minor?.verdict, "pass");
+  assert.equal(minor?.advisory, true);
+  assert.equal(minor?.reviewedVerdict, "needs-changes");
+  assert.equal(
+    latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", ["P2", "P1"])])?.verdict,
+    "needs-changes",
+  );
+  assert.equal(
+    latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", [])])?.verdict,
+    "needs-changes",
+    "no findings listed: not guessed",
+  );
+  assert.equal(
+    latestExactHeadAgentVerdict(pr, [agentReview("needs-changes", ["P2"], "patch=complete-v1 ")])
+      ?.verdict,
+    "needs-changes",
+    "a review that did not clear security is not softened",
+  );
+  const business = latestExactHeadAgentVerdict(pr, [
+    agentReview("needs-human", [], "security=cleared patch=complete-v1 escalation=business "),
+  ]);
+  assert.equal(business?.verdict, "pass");
+  assert.equal(business?.escalation, null);
+  const permission = latestExactHeadAgentVerdict(pr, [
+    agentReview("needs-human", [], "security=cleared patch=complete-v1 escalation=permission "),
+  ]);
+  assert.equal(permission?.escalation, "permission", "permission escalations still stop");
+});
+
+test("review finding severities count only located code findings", () => {
+  assert.deepEqual(
+    reviewFindingSeverities("- [P2] x — `a:1`\n- [P1] risk without a location"),
+    [2],
+  );
+  assert.deepEqual(
+    reviewFindingSeverities(
+      "Full review comments:\n\n- [P0] x — `a:1`\nOverall correctness: no\n- [P3] y — `b:2`",
+    ),
+    [0],
+  );
+});
+
+test("only catastrophic merge-risk labels stop a PR", () => {
+  for (const label of ["compatibility", "message-delivery", "automation", "other"])
+    assert.equal(RISK_LABEL_PATTERN.test(`merge-risk: 🚨 ${label}`), false, label);
+  for (const label of ["auth-provider", "security-boundary", "session-state", "availability"])
+    assert.equal(RISK_LABEL_PATTERN.test(`merge-risk: 🚨 ${label}`), true, label);
 });

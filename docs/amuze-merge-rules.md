@@ -53,6 +53,25 @@ Macroscope approval. Gates after the review stopped them:
 "Ready for maintainer review" in the public review comment is only wording; the
 verdict marker behind it was `pass`.
 
+## 2026-12-02: only catastrophic risk stops
+
+Jay: "All review, back-and-forth, changes, merging, and deploying should be done
+without me. The only time it should ever come back to a thread or a human is when
+something potentially catastrophic could happen." amuze-prize-orders#162 had parked
+for three rounds: each review found one more P2 nitpick, the repair worker could not
+prove its fix with tests, and a `merge-risk: 🚨 compatibility` label stopped it.
+
+- A complete, security-cleared exact-head review whose code findings are all P2 or P3
+  counts as a pass with advice (`advisory: true` in the parsed verdict). It merges once
+  the usual gates pass instead of going to repair or a person. Any P0 or P1 finding
+  keeps it as "needs changes".
+- A `business` escalation on such a review is dropped the same way. `permission` and
+  security escalations still stop.
+- `merge-risk:` labels stop only for auth, security, session-state and availability.
+  Compatibility, message-delivery, automation and "other" no longer stop.
+- Everything else below is unchanged: green checks, Macroscope's exact-head approval,
+  hard-stop paths, drafts, forks and pause labels.
+
 ## The rules
 
 | | Pull request | Rule |
