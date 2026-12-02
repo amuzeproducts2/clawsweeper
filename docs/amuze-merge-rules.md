@@ -69,6 +69,12 @@ prove its fix with tests, and a `merge-risk: 🚨 compatibility` label stopped i
   security escalations still stop.
 - `merge-risk:` labels stop only for auth, security, session-state and availability.
   Compatibility, message-delivery, automation and "other" no longer stop.
+- Follow-up the same night (PR 36), for the three PRs still parked under the old rules:
+  a saved "agent review requires business" pause is re-judged every cycle instead of
+  waiting for a new commit; Dependabot major or unknown-size updates go to the
+  independent exact-head review (and may be repaired) instead of a person; a
+  "needs-human" review with no escalation (a failed or unproven review) is reviewed
+  again.
 - Everything else below is unchanged: green checks, Macroscope's exact-head approval,
   hard-stop paths, drafts, forks and pause labels.
 

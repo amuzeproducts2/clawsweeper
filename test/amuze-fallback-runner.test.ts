@@ -4222,10 +4222,11 @@ test("the review-free Dependabot lane needs proof; anything short of it goes to 
     block(mixed, { pullCommits: [signedDependabotCommit(), signedDependabotCommit()] }),
     "commit history is not Dependabot-only",
   );
-  // Stops: a major update, a pause label, a fork, and GitHub's own branch rules.
+  // A major update leaves the review-free lane for ClawSweeper's independent review
+  // (2026-12-02). Stops: a pause label, a fork, and GitHub's own branch rules.
   const major = dependabotPr({ commits: [dependabotCommit({ kind: "major", version: "3.0.0" })] });
   assert.equal(block(major), "dependency update is a major version");
-  assert.equal(routed(block(major)).needsAgentReview, false);
+  assert.equal(routed(block(major)).needsAgentReview, true);
   assert.equal(
     block(dependabotPr({ labels: [{ name: "do-not-merge" }] })),
     "risk/pause label present",
@@ -5825,8 +5826,13 @@ test("derived pauses are re-evaluated each cycle; escalations stay sticky", () =
     ),
     { status: "human", reason: "risk/pause label present" },
   );
-  // Escalations and other reasons stay sticky until the head changes.
-  for (const reason of ["agent review requires business", "GitHub permission denied"]) {
+  // A business escalation is re-judged each cycle (2026-12-02); other escalations and
+  // reasons stay sticky until the head changes.
+  assert.equal(
+    effectiveRepairState(paused("agent review requires business"), headSha).status,
+    "reviewed",
+  );
+  for (const reason of ["agent review requires permission", "GitHub permission denied"]) {
     const sticky = paused(reason);
     assert.equal(effectiveRepairState(sticky, headSha).status, "paused");
     assert.deepEqual(
@@ -6163,7 +6169,7 @@ test("review-free lanes obey a negative exact-head review, hard stops and rename
   );
 });
 
-test("a Dependabot update of unknown size stops like a major one", () => {
+test("a Dependabot update of unknown size leaves the review-free lanes for agent review", () => {
   const unsized = dependabotPr({
     title: "chore(deps): bump the npm group across 2 directories with 3 updates",
     commits: [dependabotCommit({ kind: null })],
@@ -6196,10 +6202,8 @@ test("a Dependabot update of unknown size stops like a major one", () => {
     { status: "reviewed", reviewedSha: headSha },
     "routine",
   );
-  assert.deepEqual(result, {
-    status: "human",
-    reason: "dependency update size could not be determined",
-  });
+  // The independent exact-head pass, green checks and Macroscope's approval decide.
+  assert.equal(result.status, "ready");
 });
 
 test("Dependabot commit evidence must be the inspected commits", () => {
