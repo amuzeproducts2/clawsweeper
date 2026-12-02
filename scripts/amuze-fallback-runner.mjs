@@ -2482,7 +2482,12 @@ function mergeSignalFingerprint({ pr, checks, reviews, conversationComments, rev
 // Blockers of the review-free lanes that an independent agent review can settle.
 // Everything else (major updates, pause labels, drafts, pending checks) stops there.
 const AGENT_REVIEW_ROUTED_BLOCKER =
-  /Macroscope|agent approval|review decision|not lockfile-only|commit history is not Dependabot-only|not GitHub-verified|update class is not declared|0\.x minor update|too many changed files|too large/i;
+  /Macroscope|agent approval|review decision|not lockfile-only|commit history is not Dependabot-only|not GitHub-verified|update class is not declared|0\.x minor update|too many changed files|too large|dependency update is a major version|dependency update size could not be determined|^exact-head review verdict is needs-human$/i;
+// Since 2026-12-02 (only catastrophic risk goes to a person) Dependabot major or
+// unknown-size updates and a "needs-human" review that carried no escalation (a failed
+// or unproven review) go to ClawSweeper's independent exact-head review instead of
+// waiting for Jay. Green checks, Macroscope's approval and a complete, security-cleared
+// pass still decide the merge.
 
 function mergeProgressionFlags(blocker, checks = [], reviewThreads = []) {
   const needsRepair =
@@ -3681,6 +3686,9 @@ const DERIVED_PAUSE_REASON =
 // New pauses record their kind; records written before 2026-11-28 have none and are
 // judged by their reason.
 function isDerivedPause(state) {
+  // A business escalation is re-judged every cycle: the 2026-12-02 rules drop it when
+  // the review behind it found nothing serious, and re-pause when it did.
+  if (String(state?.reason ?? "") === "agent review requires business") return true;
   if (state?.pauseKind) return state.pauseKind === "derived";
   return DERIVED_PAUSE_REASON.test(String(state?.reason ?? ""));
 }
@@ -3924,8 +3932,8 @@ function agentRepairReadiness(
   if (labels.some((label) => RISK_LABEL_PATTERN.test(label))) {
     return { status: "human", reason: "risk/pause label present" };
   }
-  const updateStop = dependabotUpdateStop(pr);
-  if (updateStop) return { status: "human", reason: updateStop };
+  // Major or unknown-size Dependabot updates take this lane: the independent review
+  // and green checks decide, not a person (2026-12-02).
   // Repair worker bounds are not merge bounds: this lane requires an independent
   // full-patch exact-head review and green checks, even for large PRs.
   const verdict = latestExactHeadAgentVerdict(pr, conversationComments);
@@ -4435,8 +4443,8 @@ function autoRepairBlocker(
   if (headOwner !== owner) return `head branch owner is ${headOwner}, not ${owner}`;
   if (pr.isCrossRepository) return "cross-repository PR";
   if (labels.some((label) => RISK_LABEL_PATTERN.test(label))) return "risk/pause label present";
-  const updateStop = dependabotUpdateStop(pr);
-  if (updateStop) return updateStop;
+  // Major or unknown-size Dependabot updates may be repaired; a fresh exact-head
+  // review decides the merge (2026-12-02).
   // A review that escalated stops repair as well as merge.
   const verdict = latestExactHeadAgentVerdict(pr, conversationComments);
   if (verdict?.escalation) return `agent review requires ${verdict.escalation}`;
